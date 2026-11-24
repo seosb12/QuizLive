@@ -703,9 +703,41 @@ if (dataFolderButton) {
 
 window.launcher.onUpdateStatus(renderUpdate);
 
+// ── 문제 폴더 ─────────────────────────────
+const setsDirEl = document.getElementById("setsDir");
+const setsStatusEl = document.getElementById("setsStatus");
+const setsOpenButton = document.querySelector(".sets-open");
+const setsChangeButton = document.querySelector(".sets-change");
+
+if (setsOpenButton) {
+  setsOpenButton.onclick = () => window.launcher.openSetsFolder();
+}
+
+if (setsChangeButton) {
+  setsChangeButton.onclick = async () => {
+    setsChangeButton.disabled = true;
+    try {
+      const result = await window.launcher.chooseSetsFolder();
+      if (setsDirEl) setsDirEl.textContent = result.setsDir;
+      if (setsStatusEl && result.error) setsStatusEl.textContent = result.error;
+      if (setsStatusEl && result.changed) {
+        setsStatusEl.textContent = result.restarted
+          ? "문제 폴더를 바꾸고 서버를 다시 시작했어요."
+          : "문제 폴더를 바꿨어요. 서버를 시작하면 적용돼요.";
+      }
+    } finally {
+      setsChangeButton.disabled = false;
+    }
+  };
+}
+
 window.launcher.getAppInfo().then((info) => {
   if (versionEl) {
     versionEl.textContent = `v${info.version}`;
+  }
+
+  if (setsDirEl) {
+    setsDirEl.textContent = info.setsDir;
   }
 
   renderUpdate(info.update);

@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { request } from "../socket";
 import { confirmDialog } from "../utils/dialog";
 
 const DEFAULT_SETTINGS = {
@@ -17,6 +18,7 @@ const DEFAULT_SETTINGS = {
   questionLimit: 0,
   excludeUsedQuestions: false,
   resetUsedQuestionsOnLobby: false,
+  setNames: [],
 };
 
 const RULES = {
@@ -68,6 +70,24 @@ function GameSettings({ settings, onSave, onBack }) {
   const [form, setForm] = useState({ ...DEFAULT_SETTINGS, ...settings });
   const [errors, setErrors] = useState({});
   const [saving, setSaving] = useState(false);
+  const [sets, setSets] = useState([]);
+
+  useEffect(() => {
+    request("getSets").then((res) => {
+      if (res.success) setSets(res.sets);
+    });
+  }, []);
+
+  const chosen = new Set(form.setNames || []);
+  const toggleSet = (name) => {
+    const next = new Set(chosen);
+    if (next.has(name)) next.delete(name);
+    else next.add(name);
+    setForm((prev) => ({ ...prev, setNames: [...next] }));
+  };
+  const totalChosen = sets
+    .filter((s) => chosen.size === 0 || chosen.has(s.name))
+    .reduce((sum, s) => sum + s.count, 0);
 
   const set = (key) => (value) => {
     setForm((prev) => ({ ...prev, [key]: value }));
@@ -114,6 +134,32 @@ function GameSettings({ settings, onSave, onBack }) {
       </header>
 
       <div className="settings">
+        <section className="group sets-group">
+          <h2>출제할 문제 세트</h2>
+          {sets.length === 0 ? (
+            <p className="row muted">문제 관리에서 세트를 먼저 만들어 주세요.</p>
+          ) : (
+            <>
+              <p className="row-note">
+                {chosen.size === 0 ? "아무것도 고르지 않으면 모든 세트에서 출제해요." : `${chosen.size}개 세트를 골랐어요.`} 지금 출제
+                가능한 문제 <b className="num">{totalChosen}</b>개
+              </p>
+              <div className="set-checks">
+                {sets.map((item) => (
+                  <label key={item.name} className={chosen.has(item.name) ? "set-check on" : "set-check"}>
+                    <input type="checkbox" checked={chosen.has(item.name)} onChange={() => toggleSet(item.name)} />
+                    <span className="name">{item.name}</span>
+                    <span className="num muted">{item.count}</span>
+                  </label>
+                ))}
+              </div>
+              {[...chosen].some((n) => !sets.some((s) => s.name === n)) && (
+                <p className="form-error row-note">골라둔 세트 중 지금 문제 폴더에 없는 세트가 있어요. 없는 세트는 건너뛰어요.</p>
+              )}
+            </>
+          )}
+        </section>
+
         <section className="group">
           <h2>진행</h2>
           <NumberRow label="기본 제한시간" help="문제별 시간이 없을 때 적용" unit="초" value={form.questionTime} onChange={set("questionTime")} error={errors.questionTime} />

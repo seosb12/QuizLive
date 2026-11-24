@@ -125,6 +125,12 @@ function Lobby({ roomCode, myId, users, isHost, settings, publicUrl, onCreateQui
           {settings && (
             <dl className="summary">
               <div>
+                <dt>문제 세트</dt>
+                <dd title={(settings.setNames || []).join(", ")}>
+                  {settings.setNames?.length ? `${settings.setNames.length}개` : "전체"}
+                </dd>
+              </div>
+              <div>
                 <dt>제한시간</dt>
                 <dd className="num">{settings.questionTime}s</dd>
               </div>

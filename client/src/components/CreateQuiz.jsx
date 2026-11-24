@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import socket, { API_BASE, getAdminToken, mediaSrc, request } from "../socket";
-import { confirmDialog, notify, toast } from "../utils/dialog";
+import { confirmDialog, notify, promptText, toast } from "../utils/dialog";
 import { QUIZ_TYPE_LABEL } from "../utils/hooks";
 
 const EMPTY = {
@@ -28,7 +28,31 @@ function answerSummary(quiz) {
   return `${quiz.correctAnswer}번 · ${quiz[`choice${quiz.correctAnswer}`] ?? ""}`;
 }
 
+const LAST_SET_KEY = "ql.lastSet";
+
+function rememberSet(name) {
+  try {
+    sessionStorage.setItem(LAST_SET_KEY, name || "");
+  } catch {
+    // 저장 못 해도 동작에는 문제 없음
+  }
+}
+
 function CreateQuiz({ onBack }) {
+  // 문제 세트 = 문제 폴더의 엑셀 파일 하나
+  const [sets, setSets] = useState([]);
+  const [folder, setFolder] = useState("");
+  const [setName, setSetName] = useState(() => {
+    try {
+      return sessionStorage.getItem(LAST_SET_KEY) || "";
+    } catch {
+      return "";
+    }
+  });
+  const [warnings, setWarnings] = useState([]);
+  const [unsupported, setUnsupported] = useState([]);
+  const [loadError, setLoadError] = useState("");
+
   const [quizzes, setQuizzes] = useState([]);
   const [usedIds, setUsedIds] = useState([]);
   const [form, setForm] = useState(EMPTY);
@@ -38,25 +62,117 @@ function CreateQuiz({ onBack }) {
   const [filter, setFilter] = useState("all");
   const [keyword, setKeyword] = useState("");
 
-  useEffect(() => {
-    request("getQuizzes").then((res) => {
-      if (res.success) {
-        setQuizzes(res.quizzes);
-        setUsedIds(res.usedQuizIds || []);
-      } else {
-        notify(res.message, "문제를 불러오지 못했어요");
-      }
-    });
+  const setNameRef = useRef(setName);
+  setNameRef.current = setName;
 
-    const onQuizzes = (list) => setQuizzes(list);
+  // 세트 목록 불러오기 → 고른 세트가 없어졌으면 첫 번째 세트로
+  const loadSets = useCallback(async () => {
+    const res = await request("getSets");
+    if (!res.success) {
+      notify(res.message, "문제 세트를 불러오지 못했어요");
+      return [];
+    }
+    setSets(res.sets);
+    setUnsupported(res.unsupported || []);
+    setFolder(res.folder || "");
+    const names = res.sets.map((item) => item.name);
+    if (!names.includes(setNameRef.current)) {
+      const next = names[0] || "";
+      setSetName(next);
+      rememberSet(next);
+    }
+    return res.sets;
+  }, []);
+
+  const loadSet = useCallback(async (name) => {
+    if (!name) {
+      setQuizzes([]);
+      setWarnings([]);
+      setLoadError("");
+      return;
+    }
+    const res = await request("getSet", { name });
+    if (name !== setNameRef.current) return; // 그 사이 다른 세트를 골랐으면 무시
+    if (!res.success) {
+      setQuizzes([]);
+      setWarnings([]);
+      setLoadError(res.message);
+      return;
+    }
+    setLoadError("");
+    setQuizzes(res.quizzes);
+    setWarnings(res.warnings || []);
+    setUsedIds(res.usedQuizIds || []);
+  }, []);
+
+  useEffect(() => {
+    loadSets();
+  }, [loadSets]);
+
+  useEffect(() => {
+    loadSet(setName);
+  }, [setName, loadSet]);
+
+  // 다른 PC·엑셀에서 파일이 바뀌면 자동 새로고침
+  useEffect(() => {
+    const onChanged = async () => {
+      await loadSets();
+      loadSet(setNameRef.current);
+    };
     const onUsage = (list) => setUsedIds(list || []);
-    socket.on("updateQuizzes", onQuizzes);
+    socket.on("setsChanged", onChanged);
     socket.on("updateQuizUsage", onUsage);
     return () => {
-      socket.off("updateQuizzes", onQuizzes);
+      socket.off("setsChanged", onChanged);
       socket.off("updateQuizUsage", onUsage);
     };
-  }, []);
+  }, [loadSets, loadSet]);
+
+  const pickSet = (name) => {
+    setSetName(name);
+    rememberSet(name);
+    setForm(EMPTY);
+    setError("");
+  };
+
+  const createSet = async () => {
+    const name = await promptText("새 문제 세트", "세트 이름 (예: 수련회 1일차, 넌센스)", "", "만들기");
+    if (!name) return;
+    const res = await request("createSet", { name });
+    if (!res.success) return notify(res.message, "만들지 못했어요");
+    await loadSets();
+    pickSet(res.name);
+    toast(`"${res.name}" 세트를 만들었어요`);
+    return undefined;
+  };
+
+  const renameSet = async () => {
+    if (!setName) return;
+    const name = await promptText("세트 이름 바꾸기", "새 이름", setName, "바꾸기");
+    if (!name || name === setName) return;
+    const res = await request("renameSet", { name: setName, newName: name });
+    if (!res.success) return notify(res.message, "이름을 바꾸지 못했어요");
+    setNameRef.current = res.name;
+    pickSet(res.name);
+    await loadSets();
+    return undefined;
+  };
+
+  const deleteSet = async () => {
+    if (!setName) return;
+    const ok = await confirmDialog(
+      `"${setName}" 세트(문제 ${quizzes.length}개)를 삭제할까요? 파일은 문제 폴더의 '삭제된 세트' 폴더로 옮겨져서 나중에 되살릴 수 있어요.`,
+      "세트 삭제",
+      "삭제",
+      "취소",
+      true
+    );
+    if (!ok) return;
+    const res = await request("deleteSet", { name: setName });
+    if (!res.success) return notify(res.message, "삭제하지 못했어요");
+    await loadSets();
+    return undefined;
+  };
 
   const set = (key) => (e) => {
     const value = e && e.target ? e.target.value : e;
@@ -141,7 +257,7 @@ function CreateQuiz({ onBack }) {
 
     setSaving(true);
     const payload = { ...form, timeLimit: Number(form.timeLimit) || 0 };
-    const res = await request(form.id ? "updateQuiz" : "addQuiz", { quiz: payload });
+    const res = await request(form.id ? "updateQuiz" : "addQuiz", { setName, quiz: payload });
     setSaving(false);
 
     if (!res.success) {
@@ -149,7 +265,8 @@ function CreateQuiz({ onBack }) {
       return;
     }
 
-    setQuizzes(res.quizzes);
+    await loadSet(setName);
+    loadSets();
     toast(form.id ? "문제를 수정했어요" : "문제를 저장했어요");
     setForm((prev) => ({ ...EMPTY, quizType: prev.quizType, category: prev.category }));
   };
@@ -168,20 +285,11 @@ function CreateQuiz({ onBack }) {
 
   const remove = async (quiz) => {
     if (!(await confirmDialog(`"${quiz.question.slice(0, 40)}" 문제를 삭제할까요?`, "문제 삭제", "삭제", "취소", true))) return;
-    const res = await request("deleteQuiz", { quizId: quiz.id });
+    const res = await request("deleteQuiz", { setName, quizId: quiz.id });
     if (!res.success) return notify(res.message, "삭제 실패");
-    setQuizzes(res.quizzes);
     if (form.id === quiz.id) setForm(EMPTY);
-    return undefined;
-  };
-
-  const removeAll = async () => {
-    if (quizzes.length === 0) return;
-    if (!(await confirmDialog(`문제 ${quizzes.length}개가 모두 삭제돼요. 되돌릴 수 없어요.`, "전체 삭제", "전부 삭제", "취소", true))) return;
-    const res = await request("deleteAllQuizzes");
-    if (!res.success) return notify(res.message, "삭제 실패");
-    setQuizzes(res.quizzes);
-    setForm(EMPTY);
+    await loadSet(setName);
+    loadSets();
     return undefined;
   };
 
@@ -202,13 +310,67 @@ function CreateQuiz({ onBack }) {
           ← 대기실
         </button>
         <h1>문제 관리</h1>
-        <span className="muted num">{quizzes.length}개</span>
+        <span />
       </header>
 
+      <section className="setbar">
+        <div className="setbar-pick">
+          <span className="eyebrow">문제 세트</span>
+          {sets.length > 0 ? (
+            <select className="input" value={setName} onChange={(e) => pickSet(e.target.value)} aria-label="문제 세트 선택">
+              {sets.map((item) => (
+                <option key={item.name} value={item.name}>
+                  {item.name} ({item.error ? "읽기 오류" : `${item.count}문제`})
+                </option>
+              ))}
+            </select>
+          ) : (
+            <span className="muted">아직 세트가 없어요</span>
+          )}
+        </div>
+        <div className="setbar-actions">
+          <button className="btn btn-primary btn-sm" onClick={createSet}>
+            + 새 세트
+          </button>
+          <button className="btn btn-ghost btn-sm" onClick={renameSet} disabled={!setName}>
+            이름 바꾸기
+          </button>
+          <button className="btn btn-ghost btn-sm danger-text" onClick={deleteSet} disabled={!setName}>
+            세트 삭제
+          </button>
+        </div>
+        {folder && (
+          <p className="setbar-folder" title={folder}>
+            엑셀 파일 위치 · {folder}
+          </p>
+        )}
+        {sets.find((item) => item.name === setName)?.error && (
+          <p className="form-error setbar-note">{sets.find((item) => item.name === setName).error}</p>
+        )}
+        {unsupported.map((item) => (
+          <p key={item.file} className="form-error setbar-note">
+            {item.message}
+          </p>
+        ))}
+      </section>
+
+      {!setName ? (
+        <section className="empty-sets">
+          <h2>문제 세트를 만들어 시작하세요</h2>
+          <p className="muted">
+            세트 하나가 엑셀 파일 하나로 저장돼요. 문제 폴더에 엑셀 파일을 직접 넣어도 여기에 나타나요.
+          </p>
+          <button className="btn btn-primary btn-lg" onClick={createSet}>
+            + 새 세트 만들기
+          </button>
+        </section>
+      ) : (
       <div className="editor-grid">
         <section className="editor">
           <div className="editor-title">
-            <h2>{form.id ? "문제 수정" : "새 문제"}</h2>
+            <h2>
+              {form.id ? "문제 수정" : "새 문제"} <small className="muted">→ {setName}</small>
+            </h2>
             {form.id && (
               <button className="btn btn-ghost btn-sm" onClick={() => setForm(EMPTY)}>
                 수정 취소
@@ -342,7 +504,23 @@ function CreateQuiz({ onBack }) {
             </div>
           </div>
 
-          {visible.length === 0 && <p className="muted empty-list">{quizzes.length === 0 ? "아직 문제가 없어요. 왼쪽에서 첫 문제를 만들어 보세요." : "조건에 맞는 문제가 없어요."}</p>}
+          {loadError && <p className="form-error">{loadError}</p>}
+
+          {warnings.length > 0 && (
+            <details className="warn-box">
+              <summary>엑셀 파일에서 확인이 필요한 줄 {warnings.length}개</summary>
+              <ul>
+                {warnings.map((w) => (
+                  <li key={`${w.row}-${w.message}`}>
+                    <b className="num">{w.row}번째 줄</b> {w.message}
+                  </li>
+                ))}
+              </ul>
+              <p className="muted small">읽지 못한 줄은 지워지지 않고 엑셀 파일에 그대로 남아 있어요.</p>
+            </details>
+          )}
+
+          {visible.length === 0 && !loadError && <p className="muted empty-list">{quizzes.length === 0 ? "아직 문제가 없어요. 왼쪽에서 첫 문제를 만들어 보세요." : "조건에 맞는 문제가 없어요."}</p>}
 
           <ul className="quiz-list">
             {visible.map((quiz) => (
@@ -375,12 +553,11 @@ function CreateQuiz({ onBack }) {
             <button className="btn btn-ghost btn-sm" onClick={resetUsage}>
               출제 기록 초기화
             </button>
-            <button className="btn btn-ghost btn-sm danger-text" onClick={removeAll}>
-              전체 삭제
-            </button>
+            <span className="muted small num">{quizzes.length}문제</span>
           </div>
         </section>
       </div>
+      )}
     </main>
   );
 }

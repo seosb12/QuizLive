@@ -44,6 +44,29 @@ const UPLOADS_DIR = path.join(DATA_DIR, "uploads");
 const LOG_DIR = path.join(DATA_DIR, "logs");
 const LOG_FILE = path.join(LOG_DIR, "server.log");
 
+// ── 문제 폴더 (문제 세트 엑셀 파일이 모이는 곳) ──
+// 기본: 문서\SAFETY QUIZ 문제세트. 런처에서 구글 드라이브·OneDrive 폴더로 바꾸면 다른 PC와 공유됩니다.
+const LAUNCHER_SETTINGS = path.join(DATA_DIR, "launcher-settings.json");
+const DEFAULT_SETS_DIR = path.join(app.getPath("documents"), "SAFETY QUIZ 문제세트");
+
+function readLauncherSettings() {
+  try {
+    return JSON.parse(fs.readFileSync(LAUNCHER_SETTINGS, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+function writeLauncherSettings(next) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.writeFileSync(LAUNCHER_SETTINGS, JSON.stringify({ ...readLauncherSettings(), ...next }, null, 2));
+}
+
+function getSetsDir() {
+  const saved = readLauncherSettings().setsDir;
+  return saved && fs.existsSync(saved) ? saved : DEFAULT_SETS_DIR;
+}
+
 // 원격 기기에서 방을 만들 때 필요한 관리자 PIN (런처를 켤 때마다 새로 생성)
 const ADMIN_PIN = String(crypto.randomInt(100000, 1000000));
 
@@ -247,6 +270,7 @@ async function startServer() {
     env: {
       ...process.env,
       QUIZLIVE_DATA_DIR: DATA_DIR,
+      QUIZLIVE_SETS_DIR: getSetsDir(),
       QUIZLIVE_ADMIN_PIN: ADMIN_PIN,
     },
   });
@@ -543,12 +567,22 @@ function createBackupZip(destinationPath) {
       archive.directory(UPLOADS_DIR, "uploads");
     }
 
+    const setsDir = getSetsDir();
+    if (fs.existsSync(setsDir)) {
+      archive.directory(setsDir, "문제세트", (entry) => {
+        const parts = String(entry.name).split(/[\\/]/);
+        const base = parts[parts.length - 1];
+        return parts.includes("삭제된 세트") || base.startsWith("~$") || base.startsWith(".") ? false : entry;
+      });
+    }
+
     const backupInfo = {
       application: "SAFETY QUIZ",
       version: app.getVersion(),
       createdAt: new Date().toISOString(),
       databaseIncluded: fs.existsSync(DB_PATH),
       uploadsIncluded: fs.existsSync(UPLOADS_DIR),
+      setsIncluded: fs.existsSync(getSetsDir()),
     };
 
     archive.append(
@@ -579,6 +613,46 @@ async function removeDirectoryContents(directoryPath) {
       force: true,
     });
   }
+}
+
+// 백업의 문제 세트를 현재 문제 폴더로 합치기
+// - 같은 이름의 세트가 있고 내용이 다르면, 기존 파일은 "삭제된 세트" 폴더에 보관한 뒤 교체
+// - 백업에 없는 세트는 그대로 둠 (공유 폴더의 다른 사람 세트를 지우지 않기 위해)
+async function restoreSetsFromFolder(extractedFolder) {
+  const fromDir = path.join(extractedFolder, "문제세트");
+  if (!fs.existsSync(fromDir)) return 0;
+
+  const setsDir = getSetsDir();
+  const keepDir = path.join(setsDir, "삭제된 세트");
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+  let count = 0;
+
+  await fsp.mkdir(setsDir, { recursive: true });
+
+  for (const entry of await fsp.readdir(fromDir, { withFileTypes: true })) {
+    const from = path.join(fromDir, entry.name);
+    const to = path.join(setsDir, entry.name);
+
+    if (entry.isDirectory()) {
+      // media 등 하위 폴더: 없는 파일만 추가
+      await fsp.cp(from, to, { recursive: true, force: false, errorOnExist: false });
+      continue;
+    }
+
+    if (!/\.xlsx$/i.test(entry.name)) continue;
+
+    if (fs.existsSync(to)) {
+      const [a, b] = await Promise.all([fsp.readFile(from), fsp.readFile(to)]);
+      if (a.equals(b)) continue;
+      await fsp.mkdir(keepDir, { recursive: true });
+      await fsp.copyFile(to, path.join(keepDir, entry.name.replace(/\.xlsx$/i, ` (복원 전 ${stamp}).xlsx`)));
+    }
+
+    await fsp.copyFile(from, to);
+    count += 1;
+  }
+
+  return count;
 }
 
 async function restoreDataFromFolder(extractedFolder) {
@@ -684,6 +758,9 @@ async function restoreDataFromFolder(extractedFolder) {
       force: true,
     });
   }
+
+  // DB 복원이 끝난 뒤 문제 세트 합치기 (v3.0.x 백업에는 없음 → 서버가 DB 문제를 새 세트로 옮겨줌)
+  return restoreSetsFromFolder(extractedFolder);
 }
 
 async function handleBackup() {
@@ -938,21 +1015,25 @@ async function handleRestore() {
       "데이터를 복원하고 있습니다..."
     );
 
-    await restoreDataFromFolder(
+    const restoredSets = await restoreDataFromFolder(
       temporaryFolder
     );
 
     restoreSucceeded = true;
 
+    const doneMessage =
+      restoredSets > 0
+        ? `데이터 복원이 완료되었습니다. (문제 세트 ${restoredSets}개 복원, 바뀐 세트의 이전 파일은 '삭제된 세트' 폴더에 보관)`
+        : "데이터 복원이 완료되었습니다.";
+
     sendToLauncher(
       "backup-status",
-      "데이터 복원이 완료되었습니다."
+      doneMessage
     );
 
     return {
       success: true,
-      message:
-        "데이터 복원이 완료되었습니다.",
+      message: doneMessage,
     };
   } catch (error) {
     console.error("복원 실패:", error);
@@ -1049,6 +1130,7 @@ async function checkForUpdates() {
 
 ipcMain.handle("get-app-info", () => ({
   version: app.getVersion(),
+  setsDir: getSetsDir(),
   adminPin: ADMIN_PIN,
   dataDir: DATA_DIR,
   update: updateState,
@@ -1074,12 +1156,93 @@ ipcMain.handle("install-update", async () => {
   return { success: true };
 });
 
+ipcMain.on("open-sets-folder", async () => {
+  const dir = getSetsDir();
+  await fsp.mkdir(dir, { recursive: true });
+  shell.openPath(dir);
+});
+
+ipcMain.handle("choose-sets-folder", async () => {
+  const current = getSetsDir();
+  const result = await dialog.showOpenDialog(win, {
+    title: "문제 폴더 선택",
+    defaultPath: current,
+    buttonLabel: "이 폴더 사용",
+    properties: ["openDirectory", "createDirectory"],
+  });
+  if (result.canceled || !result.filePaths[0]) return { changed: false, setsDir: current };
+
+  const next = result.filePaths[0];
+  if (path.resolve(next) === path.resolve(current)) return { changed: false, setsDir: current };
+
+  // 지금 폴더 안의 폴더나, 지금 폴더를 품은 상위 폴더는 복사가 꼬이므로 막음
+  const rel = (a, b) => path.relative(path.resolve(a), path.resolve(b));
+  const inside = (child, parent) => {
+    const r = rel(parent, child);
+    return r && !r.startsWith("..") && !path.isAbsolute(r);
+  };
+  if (inside(next, current) || inside(current, next)) {
+    return {
+      changed: false,
+      setsDir: current,
+      error: "지금 문제 폴더의 안쪽이나 바깥쪽(상위) 폴더는 고를 수 없어요. 다른 위치에 새 폴더를 만들어 골라주세요.",
+    };
+  }
+
+  // 지금 폴더의 세트를 새 폴더로 복사할지 묻기 (같은 이름이 있으면 덮어쓰지 않음)
+  const hasSets = fs.existsSync(current) && fs.readdirSync(current).some((f) => /\.xlsx$/i.test(f));
+  if (hasSets) {
+    const answer = await dialog.showMessageBox(win, {
+      type: "question",
+      title: "문제 폴더 바꾸기",
+      message: "지금 폴더의 문제 세트를 새 폴더로 복사할까요?",
+      detail: `지금: ${current}\n새 폴더: ${next}\n\n새 폴더에 같은 이름의 세트가 있으면 그 세트는 복사하지 않아요.`,
+      buttons: ["복사하기", "복사하지 않기", "취소"],
+      defaultId: 0,
+      cancelId: 2,
+    });
+    if (answer.response === 2) return { changed: false, setsDir: current };
+    if (answer.response === 0) {
+      try {
+        await fsp.cp(current, next, {
+          recursive: true,
+          force: false,
+          errorOnExist: false,
+          filter: (src) => !src.includes(`${path.sep}삭제된 세트`) && !path.basename(src).startsWith("~$"),
+        });
+      } catch (error) {
+        return { changed: false, setsDir: current, error: `복사하지 못했어요: ${error.message}` };
+      }
+    }
+  }
+
+  writeLauncherSettings({ setsDir: next });
+
+  // 서버가 켜져 있으면 새 폴더로 다시 시작
+  const running = Boolean(serverProcess) || (await checkServerOnce());
+  if (running) {
+    await stopServer();
+    await startServer();
+  }
+
+  return { changed: true, setsDir: next, restarted: running };
+});
+
 ipcMain.on("open-data-folder", () => {
   shell.openPath(DATA_DIR);
 });
 
 app.whenReady().then(() => {
   fs.mkdirSync(DATA_DIR, { recursive: true });
+
+  // 문제 폴더 위치를 파일에 기록 (서버만 따로 켜도 같은 폴더를 쓰도록)
+  if (!readLauncherSettings().setsDir) {
+    try {
+      writeLauncherSettings({ setsDir: DEFAULT_SETS_DIR });
+    } catch (error) {
+      console.error("런처 설정 저장 실패:", error);
+    }
+  }
   setupAutoUpdater();
   createWindow();
 

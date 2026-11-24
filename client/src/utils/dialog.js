@@ -50,6 +50,25 @@ export async function confirmDialog(message, title = "확인", confirmText = "�
   return result.isConfirmed;
 }
 
+// 글자 입력 (세트 이름 등)
+export async function promptText(title, label, initial = "", confirmText = "확인") {
+  const result = await Swal.fire({
+    ...base,
+    title,
+    text: label,
+    input: "text",
+    inputValue: initial,
+    inputAttributes: { maxlength: "40", autocomplete: "off" },
+    showCancelButton: true,
+    confirmButtonText: confirmText,
+    cancelButtonText: "취소",
+    reverseButtons: true,
+    customClass: { ...base.customClass, input: "dlg-input dlg-input-text" },
+    inputValidator: (value) => (!value || !value.trim() ? "이름을 입력하세요." : undefined),
+  });
+  return result.isConfirmed ? result.value.trim() : null;
+}
+
 // 원격 기기에서 방을 만들 때 관리자 PIN 입력
 export async function askAdminPin(tryLogin) {
   const result = await Swal.fire({

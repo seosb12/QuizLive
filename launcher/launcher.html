@@ -116,6 +116,15 @@
 
     #updateText { white-space: pre-line; }
 
+    .folder-path {
+      font-size: 15px;
+      font-weight: 700;
+      word-break: break-all;
+      padding: 10px 12px;
+      background: var(--surface-2);
+      border-radius: 10px;
+    }
+
     .notice, #backupStatus, #updateText {
       margin-top: 8px;
       color: var(--muted);
@@ -177,8 +186,19 @@
     </section>
 
     <section class="card" style="grid-column: 1 / -1">
+      <h2>문제 폴더</h2>
+      <p class="folder-path" id="setsDir">-</p>
+      <p class="notice">문제 세트(엑셀 파일)가 저장되는 곳이에요. 구글 드라이브나 OneDrive 안의 폴더로 바꾸면 다른 PC와 문제를 자동으로 공유할 수 있어요.</p>
+      <div class="button-row">
+        <button class="sets-open">폴더 열기</button>
+        <button class="sets-change">위치 바꾸기</button>
+      </div>
+      <p id="setsStatus" class="notice"></p>
+    </section>
+
+    <section class="card" style="grid-column: 1 / -1">
       <h2>데이터</h2>
-      <p class="notice">문제와 업로드한 사진·영상을 ZIP으로 백업하거나 복원합니다. 업데이트해도 데이터는 그대로 유지돼요.</p>
+      <p class="notice">게임 설정과 문제 세트, 사진·영상을 ZIP으로 백업하거나 복원합니다. 복원할 때 같은 이름의 세트만 바뀌고, 이전 파일은 '삭제된 세트' 폴더에 보관돼요.</p>
       <div class="button-row">
         <button class="backup">데이터 백업</button>
         <button class="restore">데이터 복원</button>

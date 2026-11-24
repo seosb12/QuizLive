@@ -44,6 +44,14 @@ contextBridge.exposeInMainWorld("launcher", {
     return ipcRenderer.invoke("install-update");
   },
 
+  openSetsFolder() {
+    ipcRenderer.send("open-sets-folder");
+  },
+
+  chooseSetsFolder() {
+    return ipcRenderer.invoke("choose-sets-folder");
+  },
+
   openDataFolder() {
     ipcRenderer.send("open-data-folder");
   },

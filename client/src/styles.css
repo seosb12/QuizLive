@@ -582,7 +582,7 @@ textarea.input {
 .summary {
   margin: 0;
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(5, 1fr);
   gap: 8px;
 }
 
@@ -1489,6 +1489,165 @@ button.choice:disabled {
 .switch:checked::after {
   transform: translateX(20px);
   background: var(--accent-ink);
+}
+
+/* 문제 세트 바 (문제 관리 맨 위) */
+.setbar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 10px 16px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  padding: 16px 20px;
+}
+
+.setbar-pick {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.setbar-pick select {
+  max-width: 460px;
+  height: 46px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.setbar-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.setbar-note {
+  grid-column: 1 / -1;
+  font-size: 13px;
+}
+
+.setbar-folder {
+  grid-column: 1 / -1;
+  font-size: 12px;
+  color: var(--dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+select.input {
+  appearance: none;
+  background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position: calc(100% - 20px) 21px, calc(100% - 15px) 21px;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+  padding-right: 40px;
+}
+
+.empty-sets {
+  background: var(--surface);
+  border: 1px dashed var(--line);
+  border-radius: var(--radius-lg);
+  padding: 56px 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  text-align: center;
+}
+
+.empty-sets h2 {
+  font-size: 22px;
+}
+
+.warn-box {
+  background: rgba(255, 178, 61, 0.08);
+  border: 1px solid rgba(255, 178, 61, 0.45);
+  border-radius: 12px;
+  padding: 12px 14px;
+  font-size: 14px;
+}
+
+.warn-box summary {
+  cursor: pointer;
+  color: var(--c4);
+  font-weight: 700;
+}
+
+.warn-box ul {
+  margin: 10px 0 6px;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.editor-title small {
+  font-size: 14px;
+  font-weight: 500;
+}
+
+/* 게임 설정: 세트 고르기 */
+.sets-group {
+  grid-column: 1 / -1;
+}
+
+.row-note {
+  font-size: 14px;
+  color: var(--muted);
+  padding: 4px 0 10px;
+}
+
+.row-note b {
+  color: var(--accent);
+}
+
+.set-checks {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+  padding-bottom: 14px;
+}
+
+.set-check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid transparent;
+  cursor: pointer;
+}
+
+.set-check.on {
+  border-color: var(--accent);
+  background: rgba(198, 255, 61, 0.08);
+}
+
+.set-check input {
+  accent-color: var(--accent);
+  width: 18px;
+  height: 18px;
+  margin: 0;
+}
+
+.set-check .name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 650;
+}
+
+.dlg-input-text {
+  font-family: var(--font) !important;
+  font-size: 18px !important;
+  letter-spacing: 0 !important;
+  text-align: left !important;
 }
 
 .editor-grid {

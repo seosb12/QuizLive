@@ -8,6 +8,7 @@ const fs = require("fs");
 const os = require("os");
 const crypto = require("crypto");
 const multer = require("multer");
+const { createQuizStore } = require("./quizSets");
 
 // ─────────────────────────────────────────────
 // 데이터 위치
@@ -22,10 +23,31 @@ const dataDir =
   );
 
 const dbPath = path.join(dataDir, "quizlive.db");
+// v3.0.x까지 사진·영상을 두던 곳 (지금은 문제 폴더의 media로 옮겨서 사용, 예전 파일도 계속 제공)
 const uploadDir = path.join(dataDir, "uploads");
+
+// 문제 세트(엑셀 파일)가 모이는 문제 폴더
+// 1) 런처가 QUIZLIVE_SETS_DIR로 알려준 위치
+// 2) 런처 없이 서버만 켠 경우(개발 중): 런처가 기록해 둔 위치 (launcher-settings.json)
+// 3) 둘 다 없으면 데이터 폴더 안
+// → 런처로 켜든 서버만 켜든 항상 같은 폴더를 쓰도록 (다르면 기존 문제가 엉뚱한 폴더로 옮겨질 수 있음)
+function resolveSetsDir() {
+  if (process.env.QUIZLIVE_SETS_DIR) return process.env.QUIZLIVE_SETS_DIR;
+  try {
+    const saved = JSON.parse(fs.readFileSync(path.join(dataDir, "launcher-settings.json"), "utf8")).setsDir;
+    if (saved) return saved;
+  } catch {
+    // 런처를 한 번도 안 켰으면 없음
+  }
+  return path.join(dataDir, "문제세트");
+}
+
+const setsDir = resolveSetsDir();
+const mediaDir = path.join(setsDir, "media");
 
 fs.mkdirSync(dataDir, { recursive: true });
 fs.mkdirSync(uploadDir, { recursive: true });
+fs.mkdirSync(mediaDir, { recursive: true });
 
 const db = new Database(dbPath);
 
@@ -85,6 +107,7 @@ const io = new Server(server, {
   pingTimeout: 25000,
 });
 
+app.use("/uploads", express.static(mediaDir));
 app.use("/uploads", express.static(uploadDir));
 
 // ─────────────────────────────────────────────
@@ -102,7 +125,7 @@ const ALLOWED_MEDIA = {
 
 const upload = multer({
   storage: multer.diskStorage({
-    destination: (req, file, cb) => cb(null, uploadDir),
+    destination: (req, file, cb) => cb(null, mediaDir),
     filename: (req, file, cb) => {
       const allowedExt = ALLOWED_MEDIA[file.mimetype] || [];
       const ext = path.extname(file.originalname).toLowerCase();
@@ -209,6 +232,7 @@ const DEFAULT_SETTINGS = {
   questionLimit: 0,
   excludeUsedQuestions: false,
   resetUsedQuestionsOnLobby: false,
+  setNames: [], // 출제할 문제 세트 (비어 있으면 전체)
 };
 
 function loadSavedGameSettings() {
@@ -232,6 +256,61 @@ function saveGameSettings(settings) {
 
 let savedGameSettings = loadSavedGameSettings();
 
+// 관리자 화면들에 "세트가 바뀌었어요" 알림 (짧은 시간에 여러 번 바뀌면 한 번만)
+let setsChangedTimer = null;
+function notifySetsChanged() {
+  clearTimeout(setsChangedTimer);
+  setsChangedTimer = setTimeout(() => {
+    for (const [, client] of io.of("/").sockets) {
+      if (client.data.isAdmin) client.emit("setsChanged");
+    }
+  }, 300);
+}
+
+// quizStore는 normalizeQuizInput을 쓰므로 함수 선언(호이스팅) 덕분에 여기서 만들어도 됩니다.
+const quizStore = createQuizStore({ dir: setsDir, normalize: normalizeQuizInput, onChange: notifySetsChanged });
+
+// v3.0.x까지 DB에 있던 문제와 사진을 한 번만 문제 폴더로 옮깁니다 (DB 원본은 그대로 둠)
+(function migrateLegacyQuizzes() {
+  const done = db.prepare("SELECT value FROM app_settings WHERE key = ?").get("migratedToSets");
+  if (done) return;
+
+  try {
+    const legacy = getAllQuizzes().map((q) => ({
+      ...q,
+      correctAnswer: Number(q.correctAnswer) || 1,
+      timeLimit: Number(q.timeLimit) || 0,
+    }));
+    if (legacy.length > 0) {
+      // 예전 백업을 복원한 경우 "기존 문제"가 이미 있을 수 있어서 빈 이름을 찾음
+      let name = "기존 문제";
+      for (let n = 2; quizStore.exists(name); n += 1) name = `기존 문제 ${n}`;
+      quizStore.importLegacy(name, legacy);
+      console.log(`기존 문제 ${legacy.length}개를 "${name}" 세트로 옮겼습니다.`);
+    }
+
+    for (const file of fs.readdirSync(uploadDir)) {
+      const target = path.join(mediaDir, file);
+      if (!fs.existsSync(target)) fs.copyFileSync(path.join(uploadDir, file), target);
+    }
+
+    db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)").run("migratedToSets", "1");
+  } catch (error) {
+    console.error("기존 문제 옮기기 실패 (다음 실행 때 다시 시도):", error);
+  }
+})();
+
+// 엑셀에서 직접 고치거나 클라우드 동기화로 파일이 바뀌면 화면 새로고침
+try {
+  const watcher = fs.watch(setsDir, (event, file) => {
+    if (file && /\.(xlsx|xls|xlsm|csv)$/i.test(file) && !file.startsWith("~$")) notifySetsChanged();
+  });
+  // 폴더가 지워지거나 네트워크 드라이브가 끊겨도 서버가 꺼지지 않게
+  watcher.on("error", (error) => console.error("문제 폴더 감시 중단:", error.message));
+} catch (error) {
+  console.error("문제 폴더 감시를 시작하지 못했습니다:", error.message);
+}
+
 function getAllQuizzes() {
   return db.prepare("SELECT * FROM quizzes ORDER BY id ASC").all();
 }
@@ -250,7 +329,8 @@ function normalizeQuizInput(quiz = {}) {
   if (!question) return { error: "문제를 입력하세요." };
 
   const mediaUrl = cleanText(quiz.mediaUrl, 300);
-  if (mediaUrl && !/^\/uploads\/[\w.-]+$/.test(mediaUrl) && !/^https?:\/\//.test(mediaUrl)) {
+  const isUpload = /^\/uploads\/[^/\\]+$/.test(mediaUrl) && !mediaUrl.includes("..");
+  if (mediaUrl && !isUpload && !/^https?:\/\//.test(mediaUrl)) {
     return { error: "시각자료 주소가 올바르지 않습니다." };
   }
 
@@ -733,6 +813,9 @@ function validateSettings(input = {}) {
     settings[key] = Boolean(input[key]);
   });
 
+  const names = Array.isArray(input.setNames) ? input.setNames : [];
+  settings.setNames = [...new Set(names.map((n) => String(n ?? "").trim()).filter(Boolean))].slice(0, 100);
+
   return { settings };
 }
 
@@ -1034,14 +1117,49 @@ io.on("connection", (socket) => {
     io.to(ctx.roomCode).emit("updateSettings", next);
   });
 
+  // ── 문제 세트 (엑셀 파일) ──────────────────
+  // 세트 작업은 파일 입출력이라 실패할 수 있어서(엑셀에서 열려 있음 등) 오류 메시지를 그대로 돌려줍니다.
+  const setTask = (reply, task) => {
+    try {
+      reply({ success: true, ...(task() || {}) });
+    } catch (error) {
+      reply({ success: false, message: error.message });
+    }
+  };
+
+  on("getSets", (payload, reply) => setTask(reply, () => ({ ...quizStore.list(), folder: quizStore.dir })), { admin: true });
+
   on(
-    "getQuizzes",
-    (payload, reply) => {
-      const room = rooms[socket.data.roomCode];
-      reply({ success: true, quizzes: getAllQuizzes(), usedQuizIds: room?.usedQuizIds || [] });
-    },
+    "getSet",
+    ({ name }, reply) =>
+      setTask(reply, () => {
+        const room = rooms[socket.data.roomCode];
+        return { name, ...quizStore.get(String(name ?? "")), usedQuizIds: room?.usedQuizIds || [] };
+      }),
     { admin: true }
   );
+
+  on("createSet", ({ name }, reply) => setTask(reply, () => ({ name: quizStore.create(name) })), { admin: true });
+
+  on(
+    "renameSet",
+    ({ name, newName }, reply) =>
+      setTask(reply, () => {
+        const renamed = quizStore.rename(String(name ?? ""), newName);
+        // 게임 설정에 골라둔 세트 이름도 같이 바꿈
+        const fix = (list) => list.map((n) => (n === name ? renamed : n));
+        savedGameSettings = { ...savedGameSettings, setNames: fix(savedGameSettings.setNames || []) };
+        saveGameSettings(savedGameSettings);
+        Object.values(rooms).forEach((room) => {
+          room.settings.setNames = fix(room.settings.setNames || []);
+          io.to(room.code).emit("updateSettings", room.settings);
+        });
+        return { name: renamed };
+      }),
+    { admin: true }
+  );
+
+  on("deleteSet", ({ name }, reply) => setTask(reply, () => quizStore.remove(String(name ?? ""))), { admin: true });
 
   on(
     "resetUsedQuizHistory",
@@ -1056,108 +1174,35 @@ io.on("connection", (socket) => {
     { admin: true }
   );
 
-  const emitQuizzesToAdmins = () => {
-    const quizzes = getAllQuizzes();
-    for (const [, client] of io.of("/").sockets) {
-      if (client.data.isAdmin) client.emit("updateQuizzes", quizzes);
-    }
-    return quizzes;
-  };
-
   on(
     "addQuiz",
-    ({ quiz }, reply) => {
+    ({ setName, quiz }, reply) => {
       const { data, error } = normalizeQuizInput(quiz);
       if (error) return reply({ success: false, message: error });
-
-      const result = db
-        .prepare(`
-          INSERT INTO quizzes
-          (category, quizType, mediaUrl, mediaType, question, choice1, choice2, choice3, choice4, correctAnswer, shortAnswer, timeLimit)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `)
-        .run(
-          data.category,
-          data.quizType,
-          data.mediaUrl,
-          data.mediaType,
-          data.question,
-          data.choice1,
-          data.choice2,
-          data.choice3,
-          data.choice4,
-          data.correctAnswer,
-          data.shortAnswer,
-          data.timeLimit
-        );
-
-      reply({ success: true, id: Number(result.lastInsertRowid), quizzes: emitQuizzesToAdmins() });
+      setTask(reply, () => quizStore.addQuiz(String(setName ?? ""), data));
     },
     { admin: true }
   );
 
   on(
     "updateQuiz",
-    ({ quiz }, reply) => {
-      const id = Number(quiz?.id);
-      if (!Number.isInteger(id)) return reply({ success: false, message: "수정할 문제 ID가 없습니다." });
-
+    ({ setName, quiz }, reply) => {
       const { data, error } = normalizeQuizInput(quiz);
       if (error) return reply({ success: false, message: error });
-
-      db.prepare(`
-        UPDATE quizzes SET
-          category = ?, quizType = ?, mediaUrl = ?, mediaType = ?, question = ?,
-          choice1 = ?, choice2 = ?, choice3 = ?, choice4 = ?,
-          correctAnswer = ?, shortAnswer = ?, timeLimit = ?
-        WHERE id = ?
-      `).run(
-        data.category,
-        data.quizType,
-        data.mediaUrl,
-        data.mediaType,
-        data.question,
-        data.choice1,
-        data.choice2,
-        data.choice3,
-        data.choice4,
-        data.correctAnswer,
-        data.shortAnswer,
-        data.timeLimit,
-        id
-      );
-
-      reply({ success: true, quizzes: emitQuizzesToAdmins() });
+      setTask(reply, () => quizStore.updateQuiz(String(setName ?? ""), String(quiz?.id ?? ""), data));
     },
     { admin: true }
   );
 
   on(
     "deleteQuiz",
-    ({ quizId }, reply) => {
-      db.prepare("DELETE FROM quizzes WHERE id = ?").run(Number(quizId));
-
-      Object.values(rooms).forEach((room) => {
-        room.usedQuizIds = room.usedQuizIds.filter((id) => String(id) !== String(quizId));
-      });
-
-      reply({ success: true, quizzes: emitQuizzesToAdmins() });
-    },
-    { admin: true }
-  );
-
-  on(
-    "deleteAllQuizzes",
-    (payload, reply) => {
-      db.prepare("DELETE FROM quizzes").run();
-
-      Object.values(rooms).forEach((room) => {
-        room.usedQuizIds = [];
-        io.to(room.code).emit("updateQuizUsage", []);
-      });
-
-      reply({ success: true, quizzes: emitQuizzesToAdmins() });
-    },
+    ({ setName, quizId }, reply) =>
+      setTask(reply, () => {
+        quizStore.deleteQuiz(String(setName ?? ""), String(quizId ?? ""));
+        Object.values(rooms).forEach((room) => {
+          room.usedQuizIds = room.usedQuizIds.filter((id) => String(id) !== String(quizId));
+        });
+      }),
     { admin: true }
   );
 
@@ -1166,9 +1211,20 @@ io.on("connection", (socket) => {
     if (!ctx) return;
     const { room, roomCode } = ctx;
 
-    const quizzes = getAllQuizzes();
+    let quizzes;
+    let skipped = [];
+    try {
+      ({ quizzes, skipped } = quizStore.collect(room.settings.setNames || []));
+    } catch (error) {
+      return reply({ success: false, message: error.message });
+    }
     if (quizzes.length === 0) {
-      return reply({ success: false, message: "저장된 문제가 없습니다. 문제를 먼저 만들어주세요." });
+      return reply({
+        success: false,
+        message: room.settings.setNames?.length
+          ? "고른 문제 세트에 문제가 없습니다. 게임 설정에서 세트를 확인하세요."
+          : "저장된 문제가 없습니다. 문제 관리에서 세트를 만들고 문제를 추가하세요.",
+      });
     }
 
     const quizList = makeGameQuizList(quizzes, room.settings, room.usedQuizIds);
@@ -1189,7 +1245,7 @@ io.on("connection", (socket) => {
       user.submitted = false;
     });
 
-    reply({ success: true });
+    reply({ success: true, skipped });
     startCurrentQuiz(roomCode);
   });
 
@@ -1390,8 +1446,9 @@ if (require.main === module) {
   server.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on port ${PORT}`);
     console.log(`데이터 폴더: ${dataDir}`);
+    console.log(`문제 폴더: ${setsDir}`);
     console.log(`관리자 PIN: ${ADMIN_PIN}`);
   });
 }
 
-module.exports = { server, io, rooms, ADMIN_PIN, normalizeTextAnswer, getAcceptedAnswers, checkAnswer };
+module.exports = { server, io, rooms, ADMIN_PIN, normalizeTextAnswer, getAcceptedAnswers, checkAnswer, quizStore, setsDir };

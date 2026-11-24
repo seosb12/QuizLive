@@ -177,7 +177,11 @@ function App() {
     return true;
   };
 
-  const startGame = async () => fail(await request("startGame"));
+  const startGame = async () => {
+    const res = await request("startGame");
+    if (fail(res)) return;
+    if (res.skipped?.length) toast(`읽을 수 없는 세트는 빼고 시작했어요: ${res.skipped.join(", ")}`);
+  };
   const revealAnswer = async () => fail(await request("revealAnswer"));
   const nextQuiz = async () => fail(await request("nextQuiz"));
 

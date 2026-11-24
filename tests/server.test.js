@@ -2,6 +2,7 @@ const assert = require("assert");
 const { makeClient, load } = require("./harness");
 // 실행:  node tests/server.test.js   (v3 폴더에서)
 const path = require("path");
+const fs = require("fs");
 const srv = load(path.join(__dirname, "../server/server.js"));
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 let pass = 0;
@@ -16,11 +17,11 @@ const ok = (c, m) => { assert.ok(c, m); pass++; console.log("  ✓", m); };
 
   const remote = makeClient({ remote: true });
   ok(remote.last("adminStatus").isAdmin === false, "Cloudflare 경유 접속은 관리자가 아님");
-  let r = await remote.call("deleteAllQuizzes", {});
+  let r = await remote.call("deleteSet", { name: "수련회" });
   ok(r.success === false && r.needAdmin, "원격 참가자는 전체 삭제 불가");
-  r = await remote.call("addQuiz", { quiz: { question: "x", quizType: "ox", correctAnswer: 1 } });
+  r = await remote.call("addQuiz", { setName: "수련회", quiz: { question: "x", quizType: "ox", correctAnswer: 1 } });
   ok(r.success === false, "원격 참가자는 문제 추가 불가");
-  r = await remote.call("getQuizzes", {});
+  r = await remote.call("getSet", { name: "수련회" });
   ok(r.success === false, "원격 참가자는 정답 포함 문제 목록 조회 불가");
   r = await remote.call("createRoom", { nickname: "해커", clientKey: "remote-key-1" });
   ok(r.success === false, "원격은 PIN 없이 방 생성 불가");
@@ -29,13 +30,20 @@ const ok = (c, m) => { assert.ok(c, m); pass++; console.log("  ✓", m); };
 
   // 콜백 없이 보내도 서버가 죽지 않아야 함
   await remote.call("joinRoom", { roomCode: "000000" }, true);
-  await remote.call("deleteAllQuizzes", undefined, true);
+  await remote.call("deleteSet", undefined, true);
   ok(true, "콜백 없는 요청에도 예외 없음");
 
   // 관리자(로컬)
   const host = makeClient();
   ok(host.last("adminStatus").isAdmin === true, "서버 PC 접속은 자동 관리자");
-  const add = (quiz) => host.call("addQuiz", { quiz });
+  r = await host.call("createSet", { name: "수련회" });
+  ok(r.success, "문제 세트(엑셀 파일) 만들기");
+  ok(fs.existsSync(path.join(srv.setsDir, "수련회.xlsx")), "문제 폴더에 수련회.xlsx 생성");
+  r = await host.call("createSet", { name: "수련회" });
+  ok(!r.success, "같은 이름 세트는 거부");
+  r = await host.call("createSet", { name: "나쁜/이름" });
+  ok(!r.success, "파일 이름에 못 쓰는 기호 거부");
+  const add = (quiz, setName = "수련회") => host.call("addQuiz", { setName, quiz });
   r = await add({ quizType: "multiple", question: "Q1", choice1: "a", choice2: "b", choice3: "c", choice4: "d", correctAnswer: 3, timeLimit: 30 });
   ok(r.success, "객관식 추가");
   r = await add({ quizType: "balance", question: "짜장 vs 짬뽕", choice1: "짜장", choice2: "짬뽕" });
@@ -85,7 +93,8 @@ const ok = (c, m) => { assert.ok(c, m); pass++; console.log("  ✓", m); };
   ok(res1.users.find((u) => u.nickname === "영희").penaltyScore === 20, "미제출 감점 적용");
 
   // 게임 중 전체 삭제해도 진행 중 게임 유지
-  await host.call("deleteAllQuizzes", {});
+  r = await host.call("deleteSet", { name: "수련회" });
+  ok(r.success && fs.readdirSync(path.join(srv.setsDir, "삭제된 세트")).length === 1, "세트 삭제는 '삭제된 세트' 폴더로 이동");
   r = await host.call("nextQuiz", {});
   ok(r.success && !r.gameEnd, "게임 중 문제 전체 삭제해도 다음 문제 진행");
   const q2 = p1.last("showQuiz");
@@ -114,7 +123,8 @@ const ok = (c, m) => { assert.ok(c, m); pass++; console.log("  ✓", m); };
 
   // 게임 중 연결 끊김 → 유예시간이 지나도 자리 유지
   await host.call("returnToLobby", {});
-  await add({ quizType: "ox", question: "OX", correctAnswer: 1 });
+  await host.call("createSet", { name: "2부" });
+  await add({ quizType: "ox", question: "OX", correctAnswer: 1 }, "2부");
   await host.call("startGame", {});
   const p3 = makeClient({ remote: true });
   r = await p3.call("joinRoom", { roomCode: code, nickname: "졸린애", clientKey: "p3-key-0001" });
@@ -155,7 +165,7 @@ const ok = (c, m) => { assert.ok(c, m); pass++; console.log("  ✓", m); };
   const tablet = makeClient({ remote: true });
   r = await tablet.call("adminLogin", { pin: "123456" });
   ok(r.success && r.adminToken, "올바른 PIN이면 원격 관리자 허용");
-  r = await tablet.call("getQuizzes", {});
+  r = await tablet.call("getSets", {});
   ok(r.success, "PIN 로그인 후 문제 관리 가능");
 
   // 방장 나가면 방 종료

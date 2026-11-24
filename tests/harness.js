@@ -5,7 +5,8 @@ const Module = require("module");
 const path = require("path");
 const os = require("os");
 const fs = require("fs");
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ql-"));
+// 테스트가 미리 데이터 폴더를 준비해 둘 수 있도록 (예: 예전 DB 이관 테스트)
+const tmp = process.env.QUIZLIVE_DATA_DIR || fs.mkdtempSync(path.join(os.tmpdir(), "ql-"));
 process.env.QUIZLIVE_DATA_DIR = tmp;
 process.env.QUIZLIVE_ADMIN_PIN = "123456";
 process.env.QUIZLIVE_PLAYER_GRACE_MS = "40";

@@ -9,6 +9,18 @@ const os = require("os");
 const crypto = require("crypto");
 const multer = require("multer");
 const { createQuizStore } = require("./quizSets");
+const {
+  ADMIN_PIN,
+  isLocalRequest,
+  isLauncherRequest,
+  rejectLauncherRequest,
+  clientIp,
+  isAdminHttp,
+  tryAdminPin,
+  applyHttpSecurity,
+  socketAllowRequest,
+  looksLikeMedia,
+} = require("./security");
 
 // ─────────────────────────────────────────────
 // 데이터 위치
@@ -52,56 +64,16 @@ fs.mkdirSync(mediaDir, { recursive: true });
 const db = new Database(dbPath);
 
 // ─────────────────────────────────────────────
-// 관리자 인증
-// - 서버를 켠 PC에서 직접 접속(localhost)하면 자동으로 관리자
-// - 다른 기기에서는 런처에 표시되는 관리자 PIN을 입력해야 관리자
-// Cloudflare 터널을 거친 접속은 localhost처럼 보이지만
-// cf-connecting-ip / x-forwarded-for 헤더가 붙으므로 원격으로 판단합니다.
-// ─────────────────────────────────────────────
-const ADMIN_PIN =
-  process.env.QUIZLIVE_ADMIN_PIN ||
-  String(crypto.randomInt(100000, 1000000));
-
-const adminTokens = new Set();
-const MAX_PIN_ATTEMPTS = 5;
-
-const LOOPBACK = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
-
-function isLocalRequest(address, headers = {}) {
-  if (!LOOPBACK.has(String(address || ""))) return false;
-
-  return !(
-    headers["cf-connecting-ip"] ||
-    headers["cf-ray"] ||
-    headers["x-forwarded-for"] ||
-    headers["x-real-ip"]
-  );
-}
-
-function safeEqual(a, b) {
-  const left = Buffer.from(String(a));
-  const right = Buffer.from(String(b));
-  return left.length === right.length && crypto.timingSafeEqual(left, right);
-}
-
-function isAdminHttp(req) {
-  if (isLocalRequest(req.socket.remoteAddress, req.headers)) return true;
-
-  const token = req.headers["x-admin-token"];
-  return Boolean(token) && adminTokens.has(String(token));
-}
-
-// ─────────────────────────────────────────────
 // Express / Socket.IO
 // ─────────────────────────────────────────────
 const app = express();
-app.use(cors());
+applyHttpSecurity(app, cors); // 보안 헤더 · 다른 웹사이트 요청 차단 (security.js)
 app.use(express.json({ limit: "1mb" }));
 
 const server = http.createServer(app);
 
 const io = new Server(server, {
-  cors: { origin: "*" },
+  allowRequest: socketAllowRequest, // 다른 웹사이트에서 온 소켓 연결 거부 (security.js)
   maxHttpBufferSize: 1e6,
   pingInterval: 20000,
   pingTimeout: 25000,
@@ -165,6 +137,13 @@ app.post(
 
       if (!req.file) {
         res.status(400).json({ success: false, message: "업로드된 파일이 없습니다." });
+        return;
+      }
+
+      // 브라우저가 알려준 형식만 믿지 않고 파일 앞부분으로 실제 종류를 확인
+      if (!looksLikeMedia(req.file.path, req.file.mimetype)) {
+        fs.rmSync(req.file.path, { force: true });
+        res.status(400).json({ success: false, message: "이미지 또는 동영상 파일이 아닙니다." });
         return;
       }
 
@@ -773,7 +752,8 @@ function getRoomSnapshot(room, user) {
     users: publicUsers(room),
     phase: room.phase,
     currentQuiz: room.phase === "quiz" && room.currentQuiz ? quizPayload(room) : null,
-    myAnswer: room.answers[user.id] || null,
+    // 정답 공개 전에 맞았는지(isCorrect)·점수가 새지 않도록 고른 답만 돌려줌
+    myAnswer: room.answers[user.id] ? { selectedAnswer: room.answers[user.id].selectedAnswer } : null,
     result: room.phase === "result" ? getResultData(room) : null,
     ranking: room.phase === "final" ? room.finalRanking || getRanking(room) : null,
   };
@@ -823,8 +803,8 @@ function validateSettings(input = {}) {
 // HTTP: 런처 전용 상태 조회 (서버 PC에서만)
 // ─────────────────────────────────────────────
 app.get("/api/launcher-status", (req, res) => {
-  if (!isLocalRequest(req.socket.remoteAddress, req.headers)) {
-    res.status(404).end();
+  if (!isLauncherRequest(req)) {
+    rejectLauncherRequest(req, res);
     return;
   }
 
@@ -848,7 +828,7 @@ app.get("/api/launcher-status", (req, res) => {
 let publicUrl = "";
 
 app.post("/api/public-url", (req, res) => {
-  if (!isLocalRequest(req.socket.remoteAddress, req.headers)) {
+  if (!isLauncherRequest(req)) {
     res.status(404).end();
     return;
   }
@@ -868,7 +848,7 @@ app.post("/api/public-url", (req, res) => {
 // ─────────────────────────────────────────────
 io.on("connection", (socket) => {
   socket.data.isAdmin = isLocalRequest(socket.handshake.address, socket.handshake.headers);
-  socket.data.pinAttempts = 0;
+  socket.data.ip = clientIp(socket.handshake.address, socket.handshake.headers);
   socket.emit("adminStatus", { isAdmin: socket.data.isAdmin });
   if (socket.data.isAdmin) socket.emit("publicUrl", publicUrl);
 
@@ -960,23 +940,14 @@ io.on("connection", (socket) => {
       return;
     }
 
-    if (socket.data.pinAttempts >= MAX_PIN_ATTEMPTS) {
-      reply({ success: false, message: "시도 횟수를 초과했습니다. 새로고침 후 다시 시도하세요." });
+    // PIN 확인 + IP별 시도 제한 (security.js)
+    const result = tryAdminPin(socket.data.ip, pin);
+    if (!result.success) {
+      reply({ success: false, message: result.message });
       return;
     }
 
-    socket.data.pinAttempts += 1;
-
-    if (!safeEqual(String(pin ?? "").trim(), ADMIN_PIN)) {
-      reply({
-        success: false,
-        message: `PIN이 맞지 않습니다. (${socket.data.pinAttempts}/${MAX_PIN_ATTEMPTS})`,
-      });
-      return;
-    }
-
-    const token = crypto.randomBytes(24).toString("hex");
-    adminTokens.add(token);
+    const token = result.token;
     socket.data.isAdmin = true;
     socket.data.adminToken = token;
     socket.emit("adminStatus", { isAdmin: true });
@@ -1447,7 +1418,8 @@ if (require.main === module) {
     console.log(`Server running on port ${PORT}`);
     console.log(`데이터 폴더: ${dataDir}`);
     console.log(`문제 폴더: ${setsDir}`);
-    console.log(`관리자 PIN: ${ADMIN_PIN}`);
+    // 런처가 PIN을 정해 넘겨준 경우엔 런처 화면에 보이므로 로그 파일에 남기지 않음
+    if (!process.env.QUIZLIVE_ADMIN_PIN) console.log(`관리자 PIN: ${ADMIN_PIN}`);
   });
 }
 

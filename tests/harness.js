@@ -39,7 +39,7 @@ function makeClient({ remote = false } = {}) {
   io.handlers.connection(s);
   return s;
 }
-const appStub = () => { const f = (req, res) => {}; Object.assign(f, { use() {}, get() {}, post() {} }); return f; };
+const appStub = () => { const f = (req, res) => {}; Object.assign(f, { use() {}, get() {}, post() {}, disable() {} }); return f; };
 appStub.json = () => null; appStub.static = () => null;
 const multerStub = () => ({ single: () => (req, res, cb) => cb() }); multerStub.diskStorage = () => ({});
 // DB: Node 22.5+ 내장 SQLite를 쓰고, 없으면 서버에 설치된 better-sqlite3를 사용

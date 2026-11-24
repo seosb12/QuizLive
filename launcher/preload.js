@@ -32,6 +32,10 @@ contextBridge.exposeInMainWorld("launcher", {
     return ipcRenderer.invoke("get-app-info");
   },
 
+  getLauncherStatus() {
+    return ipcRenderer.invoke("get-launcher-status");
+  },
+
   checkUpdate() {
     return ipcRenderer.invoke("check-update");
   },

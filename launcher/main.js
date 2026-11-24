@@ -70,6 +70,9 @@ function getSetsDir() {
 // 원격 기기에서 방을 만들 때 필요한 관리자 PIN (런처를 켤 때마다 새로 생성)
 const ADMIN_PIN = String(crypto.randomInt(100000, 1000000));
 
+// 런처 ↔ 서버만 아는 비밀값 (PIN 조회 등 런처 전용 API에 필요, 웹페이지는 모름)
+const LAUNCHER_TOKEN = crypto.randomBytes(24).toString("hex");
+
 function writeLog(text) {
   try {
     fs.mkdirSync(LOG_DIR, { recursive: true });
@@ -94,6 +97,7 @@ function postPublicUrl(url) {
       headers: {
         "Content-Type": "application/json",
         "Content-Length": Buffer.byteLength(body),
+        "x-launcher-token": LAUNCHER_TOKEN,
       },
       timeout: 2000,
     },
@@ -213,7 +217,16 @@ async function startServer() {
     return true;
   }
 
-  const existingServer = await checkServerOnce();
+  let existingServer = await checkServerOnce();
+
+  // 예전 런처가 비정상 종료돼 남은 우리 서버는 런처 비밀값이 달라서 PIN·참가자 수를 받을 수 없음
+  // → 그 서버는 정리하고 새로 시작
+  if (existingServer && !(await getLauncherStatus())?.success && (await isOurServerRunning())) {
+    console.log("이전에 남은 SAFETY QUIZ 서버를 정리하고 새로 시작합니다.");
+    await killProcessUsingPort5000();
+    await delay(500);
+    existingServer = await checkServerOnce();
+  }
 
   if (existingServer) {
     console.log("5000번 포트에서 서버가 이미 실행 중입니다.");
@@ -272,6 +285,7 @@ async function startServer() {
       QUIZLIVE_DATA_DIR: DATA_DIR,
       QUIZLIVE_SETS_DIR: getSetsDir(),
       QUIZLIVE_ADMIN_PIN: ADMIN_PIN,
+      QUIZLIVE_LAUNCHER_TOKEN: LAUNCHER_TOKEN,
     },
   });
 
@@ -389,12 +403,12 @@ function killProcessTree(childProcess) {
   });
 }
 
-// 5000번에서 응답하는 서버가 SAFETY QUIZ 서버인지 확인
-function isOurServerRunning() {
+// 서버 상태 조회 (런처 비밀값을 붙여서, 런처만 PIN을 받을 수 있음)
+function getLauncherStatus() {
   return new Promise((resolve) => {
     const request = http.get(
       "http://127.0.0.1:5000/api/launcher-status",
-      { timeout: 1000 },
+      { timeout: 1000, headers: { "x-launcher-token": LAUNCHER_TOKEN } },
       (response) => {
         let body = "";
         response.on("data", (chunk) => {
@@ -402,19 +416,26 @@ function isOurServerRunning() {
         });
         response.on("end", () => {
           try {
-            resolve(Boolean(JSON.parse(body).success));
+            resolve(JSON.parse(body));
           } catch {
-            resolve(false);
+            resolve(null);
           }
         });
       }
     );
-    request.on("error", () => resolve(false));
+    request.on("error", () => resolve(null));
     request.on("timeout", () => {
       request.destroy();
-      resolve(false);
+      resolve(null);
     });
   });
+}
+
+// 5000번에서 응답하는 서버가 SAFETY QUIZ 서버인지 확인
+// 예전에 비정상 종료돼 남은 우리 서버는 비밀값이 달라서 PIN은 안 주지만 app: "SAFETY QUIZ"로 자신을 알려줌
+async function isOurServerRunning() {
+  const status = await getLauncherStatus();
+  return Boolean(status && (status.success || status.app === "SAFETY QUIZ"));
 }
 
 function killProcessUsingPort5000() {
@@ -1137,6 +1158,9 @@ ipcMain.handle("get-app-info", () => ({
 }));
 
 ipcMain.handle("check-update", () => checkForUpdates());
+
+// 런처 화면의 참가자 수·PIN 표시용 (화면이 직접 서버에 묻지 않고 메인 프로세스를 거침)
+ipcMain.handle("get-launcher-status", () => getLauncherStatus());
 
 ipcMain.handle("download-update", async () => {
   try {

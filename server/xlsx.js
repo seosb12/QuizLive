@@ -28,6 +28,10 @@ function crc32(buffer) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
+// 문제 세트 엑셀은 보통 수십 KB. 넉넉하게 잡아도 이보다 크면 비정상 파일
+const MAX_UNZIPPED_ENTRY = 50 * 1024 * 1024;
+const MAX_UNZIPPED_TOTAL = 100 * 1024 * 1024;
+
 function readZip(buffer) {
   // 파일 끝의 "목차 끝(EOCD)" 표시를 찾아서 목차(central directory)를 읽습니다.
   let eocd = -1;
@@ -42,6 +46,7 @@ function readZip(buffer) {
   const count = buffer.readUInt16LE(eocd + 10);
   let offset = buffer.readUInt32LE(eocd + 16);
   const files = {};
+  let totalSize = 0;
 
   for (let i = 0; i < count; i += 1) {
     if (buffer.readUInt32LE(offset) !== 0x02014b50) throw new Error("엑셀 파일이 손상되었습니다.");
@@ -59,8 +64,20 @@ function readZip(buffer) {
     const dataStart = localOffset + 30 + localNameLength + localExtraLength;
     const data = buffer.subarray(dataStart, dataStart + compressedSize);
 
+    // 압축 폭탄(작은 파일이 풀면 수 GB가 되는 파일) 대비: 풀린 크기 상한
+    const remaining = MAX_UNZIPPED_TOTAL - totalSize;
+    if (remaining <= 0) throw new Error("엑셀 파일 내용이 너무 큽니다.");
     if (method === 0) files[name] = Buffer.from(data);
-    else if (method === 8) files[name] = zlib.inflateRawSync(data);
+    else if (method === 8) {
+      try {
+        files[name] = zlib.inflateRawSync(data, { maxOutputLength: Math.min(MAX_UNZIPPED_ENTRY, remaining) });
+      } catch (error) {
+        if (error.code === "ERR_BUFFER_TOO_LARGE") throw new Error("엑셀 파일 내용이 너무 큽니다.");
+        throw error;
+      }
+    }
+    if (files[name]) totalSize += files[name].length;
+    if (totalSize > MAX_UNZIPPED_TOTAL) throw new Error("엑셀 파일 내용이 너무 큽니다.");
 
     offset += 46 + nameLength + extraLength + commentLength;
   }

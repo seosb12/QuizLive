@@ -14,6 +14,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const { readWorkbook, writeWorkbook } = require("./xlsx");
+const { resolveInsideDir } = require("./security");
 
 const COLUMNS = ["유형", "분류", "문제", "보기1", "보기2", "보기3", "보기4", "정답", "제한시간(초)", "사진·영상"];
 const KEYS = ["type", "category", "question", "choice1", "choice2", "choice3", "choice4", "answer", "timeLimit", "media"];
@@ -42,6 +43,7 @@ const TYPE_FROM_LABEL = {
 };
 
 const VIDEO_EXT = new Set([".mp4", ".webm", ".mov"]);
+const MAX_SET_FILE_BYTES = 20 * 1024 * 1024;
 const INVALID_NAME = /[\\/:*?"<>|\u0000-\u001F]/;
 const RESERVED = /^(con|prn|aux|nul|com\d|lpt\d)$/i;
 
@@ -190,7 +192,16 @@ function createQuizStore({ dir, normalize, onChange }) {
 
   fs.mkdirSync(mediaDir, { recursive: true });
 
-  const fileOf = (name) => path.join(dir, `${name}.xlsx`);
+  // 세트 이름 → 파일 경로. 문제 폴더 밖을 가리키는 이름(../ 등)은 거부 (security.js)
+  function fileOf(name) {
+    const value = String(name ?? "");
+    if (!value.trim() || value.length > 200) throw new Error("세트 이름이 올바르지 않아요.");
+    try {
+      return resolveInsideDir(dir, `${value}.xlsx`);
+    } catch {
+      throw new Error("세트 이름이 올바르지 않아요.");
+    }
+  }
 
   function checkName(name) {
     const value = String(name ?? "").trim();
@@ -203,7 +214,11 @@ function createQuizStore({ dir, normalize, onChange }) {
   }
 
   function exists(name) {
-    return fs.existsSync(fileOf(name));
+    try {
+      return fs.existsSync(fileOf(name));
+    } catch {
+      return false;
+    }
   }
 
   // .xls(옛 엑셀), .csv 등은 읽지 못하므로 목록에 "저장 형식을 바꿔주세요"로 표시
@@ -243,6 +258,10 @@ function createQuizStore({ dir, normalize, onChange }) {
 
     const cached = cache.get(name);
     if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.data;
+
+    if (stat.size > MAX_SET_FILE_BYTES) {
+      throw new Error(`"${name}" 파일이 너무 커요 (20MB 이하만 읽어요). 사진·영상은 엑셀에 넣지 말고 media 폴더에 넣어주세요.`);
+    }
 
     let sheets;
     try {

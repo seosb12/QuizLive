@@ -218,23 +218,10 @@ function updateParticipantStatus(data) {
 
 async function fetchLauncherStatus() {
   try {
-    const response = await fetch(
-      "http://127.0.0.1:5000/api/launcher-status",
-      {
-        cache: "no-store",
-      }
-    );
-
-    if (!response.ok) {
-      throw new Error(
-        `HTTP ${response.status}`
-      );
-    }
-
     const data =
-      await response.json();
+      await window.launcher.getLauncherStatus();
 
-    if (!data.success) {
+    if (!data?.success) {
       throw new Error(
         "상태 조회 실패"
       );

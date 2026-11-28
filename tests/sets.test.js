@@ -81,8 +81,16 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   ok(rows.some((row) => row.includes("의식 없는 사람의 자세는?")), "수정한 내용이 엑셀에 반영");
   ok(rows[0][0] === "유형" && rows[0][2] === "문제", "저장하면 표준 머리글로 정리");
 
-  r = await call("updateQuiz", { setName: "팀원이 만든 세트", quiz: { ...target } });
-  ok(!r.success, "이미 바뀐 문제를 옛 ID로 수정하면 새로고침 안내");
+  // ── 문제 ID 유지 (내용을 고쳐도 같은 문제로 인식 → 출제 기록 유지) ──
+  ok(rows[0][10] === "ID" && rows.some((row) => row[10] === target.id), "저장하면 숨은 ID 열에 문제 ID 기록");
+  r = await call("getSet", { name: "팀원이 만든 세트" });
+  const edited = r.quizzes.find((x) => x.question === "의식 없는 사람의 자세는?");
+  ok(edited && edited.id === target.id, "내용을 고쳐도 문제 ID는 그대로");
+  r = await call("updateQuiz", { setName: "팀원이 만든 세트", quiz: { ...edited, question: "한 번 더 고침" } });
+  r = await call("getSet", { name: "팀원이 만든 세트" });
+  ok(r.quizzes.find((x) => x.question === "한 번 더 고침")?.id === target.id, "여러 번 고쳐도 ID 유지");
+  r = await call("updateQuiz", { setName: "팀원이 만든 세트", quiz: { ...target, id: "q-not-exist" } });
+  ok(!r.success, "그 사이 지워진 문제를 수정하면 새로고침 안내");
 
   // ── 엑셀이 파일을 잠그고 있을 때 ──
   const lockedPath = path.join(srv.setsDir, "기존 문제.xlsx");
@@ -152,6 +160,39 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   ok(!r.success, "참가자는 문제 세트 목록 조회 불가");
   r = await p.call("getSet", { name: "안전교육" });
   ok(!r.success, "참가자는 정답이 든 세트 내용 조회 불가");
+
+  // ── 다른 세트의 똑같은 문제는 서로 다른 문제로 인식 ──
+  const same = [["유형", "문제", "정답"], ["OX", "똑같은 문제", "O"]];
+  fs.writeFileSync(path.join(srv.setsDir, "같은문제A.xlsx"), writeWorkbook([{ name: "문제", rows: same }]));
+  fs.writeFileSync(path.join(srv.setsDir, "같은문제B.xlsx"), writeWorkbook([{ name: "문제", rows: same }]));
+  const idA = (await call("getSet", { name: "같은문제A" })).quizzes[0].id;
+  const idB = (await call("getSet", { name: "같은문제B" })).quizzes[0].id;
+  ok(idA && idB && idA !== idB, "ID 칸 없는 엑셀이라도 세트가 다르면 같은 문제도 다른 ID");
+  await call("addQuiz", { setName: "같은문제A", quiz: { quizType: "ox", question: "앱으로 추가", correctAnswer: 1 } });
+  await call("addQuiz", { setName: "같은문제B", quiz: { quizType: "ox", question: "앱으로 추가", correctAnswer: 1 } });
+  const addedA = (await call("getSet", { name: "같은문제A" })).quizzes.find((x) => x.question === "앱으로 추가").id;
+  const addedB = (await call("getSet", { name: "같은문제B" })).quizzes.find((x) => x.question === "앱으로 추가").id;
+  ok(/^q[0-9a-f]{10}$/.test(addedA) && addedA !== addedB, "앱에서 추가한 문제는 고유 ID(q+10자리)");
+  ok((await call("getSet", { name: "같은문제A" })).quizzes.find((x) => x.question === "똑같은 문제").id === idA, "앱이 저장해도 원래 있던 줄의 ID는 그대로 기록");
+
+  // ── 엑셀 양식 받기: 받은 양식을 그대로 문제 폴더에 넣으면 세트로 읽힘 ──
+  r = await call("getTemplate", {});
+  const templateBuf = Buffer.from(r.data, "base64");
+  ok(r.success && r.fileName.endsWith(".xlsx") && readSheet(templateBuf)[0][2] === "문제", "엑셀 양식 생성 (머리글 포함)");
+  fs.writeFileSync(path.join(srv.setsDir, "양식으로 만든 세트.xlsx"), templateBuf);
+  r = await call("getSet", { name: "양식으로 만든 세트" });
+  ok(r.quizzes.length === 4 && r.warnings.length === 0, "양식의 예시 4문제(객관식·OX·주관식·밸런스)가 오류 없이 읽힘");
+  ok(new Set(r.quizzes.map((x) => x.quizType)).size === 4, "양식 예시에 4가지 유형이 모두 있음");
+  r = await p.call("getTemplate", {});
+  ok(!r.success, "참가자는 양식 받기 불가");
+
+  // ── http:// 사진 주소 경고 ──
+  fs.writeFileSync(
+    path.join(srv.setsDir, "외부사진.xlsx"),
+    writeWorkbook([{ name: "문제", rows: [["유형", "문제", "정답", "사진·영상"], ["OX", "사진 문제", "O", "http://example.com/a.png"], ["OX", "https 사진", "O", "https://example.com/b.png"]] }])
+  );
+  r = await call("getSet", { name: "외부사진" });
+  ok(r.warnings.length === 1 && r.warnings[0].row === 2 && r.warnings[0].message.includes("http://"), "http:// 사진 주소만 경고 (https는 경고 없음)");
 
   console.log(`\n모두 통과: ${pass}개`);
   process.exit(0);

@@ -86,6 +86,14 @@ export async function askAdminPin(tryLogin) {
       const res = await tryLogin(pin);
       if (!res.success) {
         Swal.showValidationMessage(res.message || "PIN이 맞지 않습니다.");
+        // input shake: 틀리면 입력칸을 좌우로 흔들고 다시 입력하기 쉽게 비워서 선택
+        const input = Swal.getInput();
+        if (input) {
+          input.classList.remove("shake");
+          void input.offsetWidth; // 같은 애니메이션을 다시 시작시키기 위해
+          input.classList.add("shake");
+          input.select();
+        }
         return false;
       }
       return res;

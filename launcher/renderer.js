@@ -205,7 +205,7 @@ function updateParticipantStatus(data) {
   const roomCount =
     Number(data.roomCount) || 0;
 
-  people.innerHTML =
+  people.textContent =
     roomCount > 0
       ? `참가자 ${totalPlayers}명 · 방 ${roomCount}개`
       : "참가자 0명";
@@ -234,7 +234,7 @@ async function fetchLauncherStatus() {
     }
   } catch (error) {
     if (people) {
-      people.innerHTML =
+      people.textContent =
         "서버 연결 대기 중";
 
       people.style.color =
@@ -268,23 +268,23 @@ function setStoppedUi() {
     adminPinEl.textContent = "------";
   }
 
-  status.innerHTML =
+  status.textContent =
     "● 서버 중지";
 
   status.style.color =
     "#FF5C7A";
 
-  cloud.innerHTML =
+  cloud.textContent =
     "Cloudflare 연결 안 됨";
 
   cloud.style.color =
     "#FFB23D";
 
-  url.innerHTML =
+  url.textContent =
     "아직 링크가 생성되지 않았습니다.";
 
   if (people) {
-    people.innerHTML =
+    people.textContent =
       "참가자 0명";
 
     people.style.color =
@@ -334,23 +334,23 @@ if (startButton) {
 
     hideQrCode();
 
-    status.innerHTML =
+    status.textContent =
       "● 서버 시작 중…";
 
     status.style.color =
       "#FFB23D";
 
-    cloud.innerHTML =
+    cloud.textContent =
       "Cloudflare 연결 준비 중…";
 
     cloud.style.color =
       "#FFB23D";
 
-    url.innerHTML =
+    url.textContent =
       "링크 생성 준비 중…";
 
     if (people) {
-      people.innerHTML =
+      people.textContent =
         "서버 연결 대기 중";
 
       people.style.color =
@@ -367,13 +367,13 @@ if (stopButton) {
 
     hideQrCode();
 
-    status.innerHTML =
+    status.textContent =
       "● 서버 종료 중…";
 
     status.style.color =
       "#FFB23D";
 
-    cloud.innerHTML =
+    cloud.textContent =
       "Cloudflare 연결 종료 중…";
 
     cloud.style.color =
@@ -402,7 +402,7 @@ if (backupButton) {
 
       setDataButtonsDisabled(true);
 
-      backupStatus.innerHTML =
+      backupStatus.textContent =
         "백업을 시작합니다…";
 
       backupStatus.style.color =
@@ -413,8 +413,9 @@ if (backupButton) {
           await window.launcher.backupData();
 
         if (result?.success) {
-          backupStatus.innerHTML =
-            `백업 완료<br>${
+          backupStatus.textContent =
+            `백업 완료
+${
               result.filePath || ""
             }`;
 
@@ -425,7 +426,7 @@ if (backupButton) {
         }
 
         if (result?.canceled) {
-          backupStatus.innerHTML =
+          backupStatus.textContent =
             "백업이 취소되었습니다.";
 
           backupStatus.style.color =
@@ -434,8 +435,9 @@ if (backupButton) {
           return;
         }
 
-        backupStatus.innerHTML =
-          `백업 실패<br>${
+        backupStatus.textContent =
+          `백업 실패
+${
             result?.message ||
             "알 수 없는 오류"
           }`;
@@ -443,8 +445,9 @@ if (backupButton) {
         backupStatus.style.color =
           "#FF5C7A";
       } catch (error) {
-        backupStatus.innerHTML =
-          `백업 실패<br>${
+        backupStatus.textContent =
+          `백업 실패
+${
             error.message
           }`;
 
@@ -465,7 +468,7 @@ if (restoreButton) {
 
       setDataButtonsDisabled(true);
 
-      backupStatus.innerHTML =
+      backupStatus.textContent =
         "복원을 준비하고 있습니다…";
 
       backupStatus.style.color =
@@ -476,7 +479,7 @@ if (restoreButton) {
           await window.launcher.restoreData();
 
         if (result?.success) {
-          backupStatus.innerHTML =
+          backupStatus.textContent =
             "데이터 복원이 완료되었습니다.";
 
           backupStatus.style.color =
@@ -486,7 +489,7 @@ if (restoreButton) {
         }
 
         if (result?.canceled) {
-          backupStatus.innerHTML =
+          backupStatus.textContent =
             "복원이 취소되었습니다.";
 
           backupStatus.style.color =
@@ -495,8 +498,9 @@ if (restoreButton) {
           return;
         }
 
-        backupStatus.innerHTML =
-          `복원 실패<br>${
+        backupStatus.textContent =
+          `복원 실패
+${
             result?.message ||
             "알 수 없는 오류"
           }`;
@@ -504,8 +508,9 @@ if (restoreButton) {
         backupStatus.style.color =
           "#FF5C7A";
       } catch (error) {
-        backupStatus.innerHTML =
-          `복원 실패<br>${
+        backupStatus.textContent =
+          `복원 실패
+${
             error.message
           }`;
 
@@ -519,7 +524,7 @@ if (restoreButton) {
 
 window.launcher.onServerStarting(
   () => {
-    status.innerHTML =
+    status.textContent =
       "● 서버 시작 중…";
 
     status.style.color =
@@ -529,7 +534,7 @@ window.launcher.onServerStarting(
 
 window.launcher.onServerStarted(
   () => {
-    status.innerHTML =
+    status.textContent =
       "● 서버 실행 중";
 
     status.style.color =
@@ -541,7 +546,7 @@ window.launcher.onServerStarted(
 
 window.launcher.onCloudflareUrl(
   async (link) => {
-    cloud.innerHTML =
+    cloud.textContent =
       "Cloudflare 연결 완료";
 
     cloud.style.color =
@@ -572,13 +577,13 @@ window.launcher.onServerError(
     stopStatusPolling();
     hideQrCode();
 
-    status.innerHTML =
+    status.textContent =
       "● 서버 실행 실패";
 
     status.style.color =
       "#FF5C7A";
 
-    cloud.innerHTML =
+    cloud.textContent =
       "Cloudflare 연결 안 됨";
 
     cloud.style.color =
@@ -587,7 +592,7 @@ window.launcher.onServerError(
     url.textContent = message;
 
     if (people) {
-      people.innerHTML =
+      people.textContent =
         "참가자 0명";
 
       people.style.color =
@@ -610,11 +615,9 @@ window.launcher.onBackupStatus(
       return;
     }
 
-    backupStatus.innerHTML =
-      String(message).replace(
-        /\n/g,
-        "<br>"
-      );
+    // 줄바꿈은 CSS(white-space: pre-line)가 처리 → HTML로 바꿀 필요 없음
+    backupStatus.textContent =
+      String(message);
 
     backupStatus.style.color =
       "#FFB23D";
@@ -624,43 +627,85 @@ window.launcher.onBackupStatus(
 // ── 자동 업데이트 ─────────────────────────
 let currentUpdate = { status: "idle" };
 
+// [업데이트 받기] 버튼: 새 버전이 있을 때만 밝게 활성화
+const updateGetButton = document.querySelector(".update-get");
+
+// 내가 직접 [업데이트 확인]을 눌렀는지 (눌렀는데 새 버전이 없으면 "업데이트 없음"을 알려주기 위해)
+let userCheckedUpdate = false;
+let noUpdateTimer = null;
+
 function renderUpdate(state) {
   currentUpdate = state || { status: "idle" };
 
-  if (!updateText || !updateButton) {
+  if (!updateText || !updateButton || !updateGetButton) {
     return;
   }
 
-  const map = {
-    idle: ["업데이트를 확인하지 않았습니다.", "업데이트 확인", false],
-    dev: ["개발 모드에서는 업데이트를 확인하지 않습니다.", "업데이트 확인", true],
-    checking: ["새 버전을 확인하는 중…", "확인 중…", true],
-    latest: ["최신 버전을 사용 중입니다.", "다시 확인", false],
-    available: [`새 버전 v${currentUpdate.version}이 있습니다.`, "업데이트 받기", false],
-    downloading: [`내려받는 중… ${currentUpdate.percent || 0}%`, "내려받는 중…", true],
-    ready: [`v${currentUpdate.version} 준비 완료. 설치하면 런처가 다시 시작됩니다.`, "지금 설치하고 재시작", false],
-    error: [`업데이트 확인 실패: ${currentUpdate.error || "인터넷 연결을 확인하세요."}`, "다시 시도", false],
+  const s = currentUpdate.status;
+
+  // "업데이트 없음"을 보여주던 중에 새 버전 소식이 오면 바로 지움
+  if (noUpdateTimer && s !== "latest" && s !== "dev") {
+    clearTimeout(noUpdateTimer);
+    noUpdateTimer = null;
+    updateButton.classList.remove("update-flash");
+  }
+
+  const texts = {
+    idle: "업데이트를 확인하지 않았습니다.",
+    dev: "개발 모드에서는 업데이트를 확인하지 않습니다.",
+    checking: "새 버전을 확인하는 중…",
+    latest: "최신 버전을 사용 중입니다.",
+    available: `새 버전 v${currentUpdate.version}이 있습니다. [업데이트 받기]를 누르세요.`,
+    downloading: `내려받는 중… ${currentUpdate.percent || 0}%`,
+    ready: `v${currentUpdate.version} 준비 완료. [지금 설치하고 재시작]을 누르면 런처가 다시 시작됩니다.`,
+    error: `업데이트 확인 실패: ${currentUpdate.error || "인터넷 연결을 확인하세요."}`,
   };
 
-  const [text, label, disabled] = map[currentUpdate.status] || map.idle;
-
   // 새 버전이 있으면 릴리스에 적은 "바뀐 점"도 함께 표시
-  const notes =
-    (currentUpdate.status === "available" || currentUpdate.status === "ready") && currentUpdate.notes
-      ? `\n바뀐 점: ${currentUpdate.notes.trim()}`
-      : "";
+  const notes = (s === "available" || s === "ready") && currentUpdate.notes ? `\n바뀐 점: ${currentUpdate.notes.trim()}` : "";
+  updateText.textContent = (texts[s] || texts.idle) + notes;
 
-  updateText.textContent = text + notes;
-  updateButton.textContent = label;
-  updateButton.disabled = disabled;
-  updateButton.classList.toggle(
-    "highlight",
-    currentUpdate.status === "available" || currentUpdate.status === "ready"
-  );
+  // [업데이트 확인]: 확인 중·내려받는 중만 빼고 항상 누를 수 있음
+  // (새 버전이 있는데 [업데이트 받기]가 켜지지 않았을 때 다시 확인하는 용도)
+  updateButton.disabled = s === "checking" || s === "downloading";
+  if (!noUpdateTimer) updateButton.textContent = s === "checking" ? "확인 중…" : "업데이트 확인";
+
+  // [업데이트 받기]: 새 버전이 있거나 설치 준비가 됐을 때만 밝게 활성화
+  const hasUpdate = s === "available" || s === "ready";
+  updateGetButton.disabled = !hasUpdate;
+  updateGetButton.classList.toggle("update-new", hasUpdate);
+  updateGetButton.textContent =
+    s === "ready" ? "지금 설치하고 재시작" : s === "downloading" ? `내려받는 중… ${currentUpdate.percent || 0}%` : "업데이트 받기";
+
+  // 직접 확인했는데 새 버전이 없으면 "업데이트 없음" 알림
+  if (userCheckedUpdate && s !== "checking") {
+    userCheckedUpdate = false;
+    if (s === "latest" || s === "dev") showNoUpdate();
+  }
+}
+
+function showNoUpdate() {
+  clearTimeout(noUpdateTimer);
+  updateButton.textContent = "업데이트 없음";
+  updateButton.classList.add("update-flash");
+  noUpdateTimer = setTimeout(() => {
+    noUpdateTimer = null;
+    updateButton.classList.remove("update-flash");
+    renderUpdate(currentUpdate);
+  }, 2500);
 }
 
 if (updateButton) {
   updateButton.onclick = async () => {
+    userCheckedUpdate = true;
+    const state = await window.launcher.checkUpdate();
+    // 개발 모드처럼 상태 알림이 따로 오지 않는 경우에도 결과를 화면에 반영
+    if (state && userCheckedUpdate) renderUpdate(state);
+  };
+}
+
+if (updateGetButton) {
+  updateGetButton.onclick = async () => {
     if (currentUpdate.status === "available") {
       await window.launcher.downloadUpdate();
       return;
@@ -674,11 +719,7 @@ if (updateButton) {
       if (ok) {
         await window.launcher.installUpdate();
       }
-
-      return;
     }
-
-    await window.launcher.checkUpdate();
   };
 }
 
@@ -732,3 +773,33 @@ window.launcher.getAppInfo().then((info) => {
 
 // 서버가 이미 켜져 있을 가능성 확인
 fetchLauncherStatus();
+// ── 관리자 PIN 새로 만들기 ─────────────────
+const pinNewButton = document.querySelector(".pin-new");
+const pinStatusEl = document.getElementById("pinStatus");
+
+if (pinNewButton) {
+  pinNewButton.onclick = async () => {
+    const ok = confirm(
+      "관리자 PIN을 새로 만들까요?\n\n예전 PIN으로 관리자가 된 다른 기기(태블릿·휴대폰)는 관리자에서 풀리고, 새 PIN을 다시 입력해야 해요.\n이 PC에서 연 화면과 진행 중인 게임은 그대로예요."
+    );
+    if (!ok) return;
+
+    pinNewButton.disabled = true;
+    try {
+      const result = await window.launcher.regeneratePin();
+      if (!result?.success) {
+        if (pinStatusEl) pinStatusEl.textContent = result?.message || "PIN을 바꾸지 못했어요.";
+        return;
+      }
+      if (adminPinEl) adminPinEl.textContent = result.pin;
+      if (pinStatusEl) {
+        pinStatusEl.textContent =
+          result.revoked > 0
+            ? `새 PIN으로 바꿨어요. 다른 기기 관리자 ${result.revoked}명이 관리자에서 풀렸어요.`
+            : "새 PIN으로 바꿨어요.";
+      }
+    } finally {
+      pinNewButton.disabled = false;
+    }
+  };
+}

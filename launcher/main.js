@@ -24,6 +24,9 @@ const cloudflare = require("./cloudflare");
 let win = null;
 let serverProcess = null;
 let cloudflareStarted = false;
+// 사용자가 서버를 끈 것인지(true) 갑자기 꺼진 것인지(false) 구분 → 갑자기 꺼졌으면 자동으로 다시 켬
+let stopRequested = false;
+let recentCrashes = [];
 let dataOperationRunning = false;
 
 const ROOT = app.isPackaged
@@ -68,7 +71,7 @@ function getSetsDir() {
 }
 
 // 원격 기기에서 방을 만들 때 필요한 관리자 PIN (런처를 켤 때마다 새로 생성)
-const ADMIN_PIN = String(crypto.randomInt(100000, 1000000));
+let ADMIN_PIN = String(crypto.randomInt(100000, 1000000));
 
 // 런처 ↔ 서버만 아는 비밀값 (PIN 조회 등 런처 전용 API에 필요, 웹페이지는 모름)
 const LAUNCHER_TOKEN = crypto.randomBytes(24).toString("hex");
@@ -86,6 +89,42 @@ function writeLog(text) {
   } catch (error) {
     console.error("로그 기록 실패:", error);
   }
+}
+
+// 런처 전용 API에 JSON 보내기 (런처 비밀값 포함). 응답 { status, body }, 실패하면 null
+function postToServer(apiPath, data) {
+  return new Promise((resolve) => {
+    const body = JSON.stringify(data);
+    const request = http.request(
+      `http://127.0.0.1:5000${apiPath}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(body),
+          "x-launcher-token": LAUNCHER_TOKEN,
+        },
+        timeout: 2000,
+      },
+      (response) => {
+        let text = "";
+        response.on("data", (chunk) => (text += chunk));
+        response.on("end", () => {
+          try {
+            resolve({ status: response.statusCode, body: JSON.parse(text) });
+          } catch {
+            resolve({ status: response.statusCode, body: null });
+          }
+        });
+      }
+    );
+    request.on("error", () => resolve(null));
+    request.on("timeout", () => {
+      request.destroy();
+      resolve(null);
+    });
+    request.end(body);
+  });
 }
 
 function postPublicUrl(url) {
@@ -261,6 +300,7 @@ async function startServer() {
   }
 
   cloudflareStarted = false;
+  stopRequested = false;
 
   console.log("SAFETY QUIZ 서버 실행");
   console.log("서버 경로:", SERVER_DIR);
@@ -326,14 +366,39 @@ async function startServer() {
     cloudflareStarted = false;
   });
 
-  serverProcess.on("exit", (code, signal) => {
+  const child = serverProcess;
+
+  child.on("exit", (code, signal) => {
     console.log(
       `서버 부모 프로세스 종료: code=${code}, signal=${signal}`
     );
 
-    serverProcess = null;
-    cloudflareStarted = false;
+    if (serverProcess === child) serverProcess = null;
 
+    // 사용자가 끄지 않았는데 꺼졌으면 자동으로 다시 켬
+    // Cloudflare 터널은 그대로 둬서 참가자 주소가 바뀌지 않음 → 휴대폰이 자동으로 다시 연결
+    // 진행 중인 게임은 서버가 저장해 두었다가 이어서 진행 (server/persist.js)
+    if (!stopRequested) {
+      const now = Date.now();
+      recentCrashes = recentCrashes.filter((t) => now - t < 60 * 1000);
+      recentCrashes.push(now);
+
+      if (recentCrashes.length <= 3) {
+        const message = "서버가 갑자기 꺼져서 다시 시작합니다. 진행 중인 게임은 저장되어 있어 이어서 진행돼요.";
+        writeLog(`[자동 재시작] ${message}
+`);
+        sendToLauncher("launcher-log", message);
+        sendToLauncher("server-starting");
+        setTimeout(() => {
+          startServer().catch((error) => sendToLauncher("server-error", error.message));
+        }, 1000);
+        return;
+      }
+
+      sendToLauncher("server-error", "서버가 1분 안에 여러 번 꺼져서 자동 재시작을 멈췄어요. 데이터 폴더 안 logs 폴더의 server.log를 확인하세요.");
+    }
+
+    cloudflareStarted = false;
     cloudflare.stopCloudflare();
     sendToLauncher("server-stopped");
   });
@@ -485,6 +550,7 @@ function killProcessUsingPort5000() {
 
 async function stopServer() {
   console.log("SAFETY QUIZ 서버 종료 시작");
+  stopRequested = true;
 
   cloudflare.stopCloudflare();
   cloudflareStarted = false;
@@ -1159,6 +1225,25 @@ ipcMain.handle("get-app-info", () => ({
 
 ipcMain.handle("check-update", () => checkForUpdates());
 
+// [PIN 새로 만들기]: 새 PIN을 만들어 서버에 알림 (서버가 꺼져 있으면 다음에 켤 때 적용)
+ipcMain.handle("regenerate-pin", async () => {
+  let next = ADMIN_PIN;
+  while (next === ADMIN_PIN) next = String(crypto.randomInt(100000, 1000000));
+
+  const running = Boolean(serverProcess) || (await checkServerOnce());
+  if (running) {
+    const result = await postToServer("/api/admin-pin", { pin: next });
+    if (!result || result.status !== 200 || !result.body?.success) {
+      return { success: false, message: "서버에 새 PIN을 알리지 못했어요. 서버를 다시 시작한 뒤 시도하세요." };
+    }
+    ADMIN_PIN = next;
+    return { success: true, pin: next, revoked: result.body.revoked || 0 };
+  }
+
+  ADMIN_PIN = next;
+  return { success: true, pin: next, revoked: 0 };
+});
+
 // 런처 화면의 참가자 수·PIN 표시용 (화면이 직접 서버에 묻지 않고 메인 프로세스를 거침)
 ipcMain.handle("get-launcher-status", () => getLauncherStatus());
 
@@ -1274,6 +1359,12 @@ app.whenReady().then(() => {
   setTimeout(() => {
     checkForUpdates();
   }, 3000);
+
+  // 런처를 켜둔 채로 있어도 새 버전이 올라오면 버튼이 밝아지도록 30분마다 다시 확인
+  // (내려받는 중이거나 설치 준비가 끝났으면 건드리지 않음)
+  setInterval(() => {
+    if (!["checking", "downloading", "ready"].includes(updateState.status)) checkForUpdates();
+  }, 30 * 60 * 1000);
 });
 
 ipcMain.on("start-server", () => {

@@ -131,17 +131,28 @@ const call = (s, ev, data) => new Promise((r) => s.timeout(3000).emit(ev, data, 
   ok(r.success === false, "addQuiz로 폴더 밖 파일 덮어쓰기 불가");
 
   // ── 3. PIN 무차별 대입 ───────────────────
-  for (let i = 1; i <= 5; i += 1) {
+  for (let i = 1; i <= 10; i += 1) {
     const att = await open({ "cf-connecting-ip": "5.5.5.5" }); // 매번 새 연결 = 예전엔 횟수가 초기화되던 방식
     await call(att.s, "adminLogin", { pin: String(100000 + i) });
     att.s.close();
   }
   let att = await open({ "cf-connecting-ip": "5.5.5.5" });
   r = await call(att.s, "adminLogin", { pin: "654321" });
-  ok(r.success === false, "같은 IP로 5번 틀리면 다시 연결해도 맞는 PIN까지 막힘");
+  ok(r.success === false, "같은 IP로 10번 틀리면 다시 연결해도 맞는 PIN까지 막힘");
   att = await open({ "cf-connecting-ip": "6.6.6.6" });
   r = await call(att.s, "adminLogin", { pin: "654321" });
   ok(r.success === true && r.adminToken, "다른 IP의 정상 사용자는 로그인 가능");
+
+  // 휴대폰 관리자가 와이파이가 끊겼다 다시 연결된 경우: 확인증(토큰)으로 PIN 없이 복귀
+  const adminToken = r.adminToken;
+  att.s.close();
+  const back = await open({ "cf-connecting-ip": "6.6.6.6" });
+  ok(!back.admin, "다시 연결된 직후에는 아직 관리자 아님");
+  r = await call(back.s, "adminLogin", { token: adminToken });
+  ok(r.success && (await call(back.s, "getSets")).success, "재연결 후 확인증으로 PIN 없이 관리자 복귀");
+  const fake = await open({ "cf-connecting-ip": "6.6.6.7" });
+  r = await call(fake.s, "adminLogin", { token: "a".repeat(48) });
+  ok(!r.success && r.tokenExpired && !(await call(fake.s, "getSets")).success, "가짜 확인증으로는 관리자가 될 수 없음");
 
   // ── 4. 정답 공개 전 정답 여부 알아내기 ──────────
   r = await call(admin, "createSet", { name: "보안테스트" });
@@ -192,6 +203,91 @@ const call = (s, ev, data) => new Promise((r) => s.timeout(3000).emit(ev, data, 
   fs.writeFileSync(path.join(process.env.QUIZLIVE_SETS_DIR, "폭탄.xlsx"), bomb);
   r = await call(admin, "getSets");
   ok(r.success && r.sets.find((s) => s.name === "폭탄")?.error, "폭탄 파일이 있어도 서버는 살아 있고 목록에 오류로 표시");
+
+  // ── 7. 참여코드 무작위 대입 ─────────────────
+  // 한 화면(연결)에서 10번 틀리면 그 화면만 막힘
+  const guesser = await open({ "cf-connecting-ip": "4.4.4.4" });
+  for (let i = 0; i < 10; i += 1) {
+    await call(guesser.s, "joinRoom", { roomCode: String(100000 + i), nickname: "찍기", clientKey: "guess-key-0001" });
+  }
+  r = await call(guesser.s, "joinRoom", { roomCode: code, nickname: "찍기", clientKey: "guess-key-0001" });
+  ok(!r.success && r.message.includes("새로고침"), "한 화면에서 참여코드를 10번 틀리면 그 화면은 맞는 코드로도 입장 불가");
+  // 같은 와이파이(같은 IP)의 다른 사람은 영향 없음
+  const sameWifi = await open({ "cf-connecting-ip": "4.4.4.4" });
+  r = await call(sameWifi.s, "joinRoom", { roomCode: code, nickname: "같은와이파이", clientKey: "samewifi-key-01" });
+  ok(r.success, "같은 와이파이의 다른 참가자는 정상 입장 (오타 낸 사람 때문에 막히지 않음)");
+
+  // 연결을 바꿔가며 계속 찍으면 IP 전체가 잠시 막힘 (같은 IP에서 300번)
+  for (let n = 0; n < 30; n += 1) {
+    const g = await open({ "cf-connecting-ip": "4.4.4.7" });
+    for (let i = 0; i < 10; i += 1) {
+      await call(g.s, "joinRoom", { roomCode: String(200000 + n * 10 + i), nickname: "찍기", clientKey: `bulk-key-${n}-xxxx` });
+    }
+    g.s.close();
+  }
+  const bulk = await open({ "cf-connecting-ip": "4.4.4.7" });
+  r = await call(bulk.s, "joinRoom", { roomCode: code, nickname: "찍기", clientKey: "bulk-key-last" });
+  ok(!r.success && r.message.includes("10분"), "연결을 바꿔가며 300번 찍은 IP는 잠시 입장 불가");
+  const friend = await open({ "cf-connecting-ip": "4.4.4.5" });
+  r = await call(friend.s, "joinRoom", { roomCode: code, nickname: "친구", clientKey: "friend-key-01" });
+  ok(r.success, "다른 IP의 참가자는 정상 입장");
+  const typo = await open({ "cf-connecting-ip": "4.4.4.6" });
+  await call(typo.s, "joinRoom", { roomCode: "000001", nickname: "오타", clientKey: "typo-key-0001" });
+  r = await call(typo.s, "joinRoom", { roomCode: code, nickname: "오타", clientKey: "typo-key-0001" });
+  ok(r.success, "참여코드 한두 번 틀린 건 바로 다시 입장 가능");
+
+  // ── 8. 관리자 PIN 새로 만들기 ───────────────
+  const tabletBefore = await open({ "cf-connecting-ip": "3.3.3.3" });
+  r = await call(tabletBefore.s, "adminLogin", { pin: "654321" });
+  const oldToken = r.adminToken;
+  ok(r.success && (await call(tabletBefore.s, "getSets")).success, "예전 PIN으로 태블릿이 관리자");
+  r = await call(tabletBefore.s, "createRoom", { nickname: "태블릿방장", clientKey: "tablet-host-key-1" });
+  const tabletRoom = r.roomCode;
+  ok(r.success && (await call(tabletBefore.s, "previewGame")).success, "예전 PIN으로 태블릿이 방을 만들고 문제 미리보기");
+
+  const post = (body, headers = {}) =>
+    fetch(`${base}/api/admin-pin`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
+  res = await post({ pin: "111111" });
+  ok(res.status === 404, "런처 비밀값 없이는 PIN 변경 불가");
+  res = await post({ pin: "111111" }, { origin: "https://evil.example", "x-launcher-token": "launcher-secret-for-test" });
+  ok(res.status === 403, "다른 웹사이트는 PIN 변경 불가");
+  res = await post({ pin: "12ab" }, { "x-launcher-token": "launcher-secret-for-test" });
+  ok(res.status === 400, "숫자 6자리가 아니면 거부");
+  res = await post({ pin: "111111" }, { "x-launcher-token": "launcher-secret-for-test" });
+  const pinRes = await res.json();
+  ok(res.status === 200 && pinRes.revoked >= 1, "런처가 PIN 변경 → 다른 기기 관리자 해제 수 알려줌");
+
+  ok(!(await call(tabletBefore.s, "getSets")).success, "PIN을 바꾸면 예전 PIN으로 들어온 태블릿은 바로 관리자 해제");
+  ok((await call(admin, "getSets")).success, "서버 PC 화면은 그대로 관리자");
+  const tabletBack = await open({ "cf-connecting-ip": "3.3.3.3" });
+  r = await call(tabletBack.s, "adminLogin", { token: oldToken });
+  ok(!r.success && r.tokenExpired, "예전 확인증으로 재접속해도 관리자 안 됨");
+
+  // 예전 PIN으로 방을 만든 태블릿이 새로고침(방장 자리로 복귀)해도 관리자 권한은 돌아오지 않음
+  const tabletHost = await open({ "cf-connecting-ip": "3.3.3.3" });
+  let lastAdminStatus = null;
+  tabletHost.s.on("adminStatus", (st) => (lastAdminStatus = st.isAdmin));
+  r = await call(tabletHost.s, "rejoinRoom", { roomCode: tabletRoom, clientKey: "tablet-host-key-1" });
+  ok(r.success && r.isHost && lastAdminStatus === false, "예전 PIN으로 만든 방의 방장이 다시 들어와도 관리자 아님");
+  r = await call(tabletHost.s, "getSets");
+  ok(!r.success && r.needAdmin, "→ 문제 관리(정답 포함)는 새 PIN이 있어야 함");
+  r = await call(tabletHost.s, "previewGame");
+  ok(!r.success && r.needAdmin, "→ 문제 미리보기(정답 포함)도 새 PIN이 있어야 함");
+  r = await call(tabletHost.s, "updateRoomSettings", { settings: srv.rooms[tabletRoom].settings });
+  ok(r.success, "→ 방 진행(설정 저장 등)은 그대로 가능");
+  r = await call(tabletHost.s, "adminLogin", { pin: "111111" });
+  ok(r.success && (await call(tabletHost.s, "getSets")).success, "→ 새 PIN을 넣으면 다시 관리자");
+
+  // 서버 PC에서 만든 방의 방장은 다시 들어와도 그대로 관리자
+  const localBack = await open({ origin: `http://localhost:${port}`, host: `localhost:${port}` });
+  r = await call(localBack.s, "rejoinRoom", { roomCode: code, clientKey: "sec-host-key-01" });
+  ok(r.success && (await call(localBack.s, "getSets")).success, "서버 PC 방장은 다시 들어와도 관리자 유지");
+  r = await call(tabletBack.s, "adminLogin", { pin: "654321" });
+  ok(!r.success, "예전 PIN은 더 이상 안 됨");
+  r = await call(tabletBack.s, "adminLogin", { pin: "111111" });
+  ok(r.success, "새 PIN으로는 로그인 가능");
+  res = await fetch(`${base}/api/launcher-status`, { headers: { "x-launcher-token": "launcher-secret-for-test" } });
+  ok((await res.json()).adminPin === "111111", "런처 화면에도 새 PIN 표시");
 
   console.log(`\n모두 통과: ${pass}개`);
   sockets.forEach((s) => s.close());

@@ -1,4 +1,5 @@
 import { io } from "socket.io-client";
+import { askAdminPin } from "./utils/dialog";
 
 export const API_BASE = import.meta.env.DEV
   ? `http://${window.location.hostname}:5000`
@@ -69,8 +70,8 @@ export function setAdminToken(token) {
   writeStorage(ADMIN_TOKEN_STORAGE, token);
 }
 
-// 콜백 대신 await로 쓸 수 있는 emit (응답이 없으면 시간초과 처리)
-export function request(eventName, payload = {}, timeoutMs = 8000) {
+// 서버에 요청 보내고 답 기다리기 (응답이 없으면 시간초과 처리)
+function emitWithReply(eventName, payload, timeoutMs) {
   return new Promise((resolve) => {
     socket.timeout(timeoutMs).emit(eventName, payload, (error, response) => {
       if (error) {
@@ -80,6 +81,31 @@ export function request(eventName, payload = {}, timeoutMs = 8000) {
       resolve(response || { success: false, message: "알 수 없는 응답입니다." });
     });
   });
+}
+
+// 관리자 PIN 입력 창 (여러 요청이 동시에 PIN이 필요해도 창은 하나만)
+let pinPrompt = null;
+function promptAdminPin() {
+  if (!pinPrompt) {
+    pinPrompt = askAdminPin((pin) => emitWithReply("adminLogin", { pin }, 8000))
+      .then((res) => {
+        if (res?.adminToken) setAdminToken(res.adminToken);
+        return Boolean(res);
+      })
+      .finally(() => {
+        pinPrompt = null;
+      });
+  }
+  return pinPrompt;
+}
+
+// 콜백 대신 await로 쓸 수 있는 emit (응답이 없으면 시간초과 처리)
+// 관리자만 할 수 있는 요청인데 관리자가 아니면(다른 기기, PIN을 새로 만든 뒤 등) PIN을 물어보고 한 번 더 시도
+export async function request(eventName, payload = {}, timeoutMs = 8000) {
+  const res = await emitWithReply(eventName, payload, timeoutMs);
+  if (!res.needAdmin || eventName === "adminLogin") return res;
+  if (!(await promptAdminPin())) return { ...res, canceled: true };
+  return emitWithReply(eventName, payload, timeoutMs);
 }
 
 export function mediaSrc(url) {

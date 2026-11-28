@@ -2,33 +2,25 @@ import { useEffect, useState } from "react";
 import { request } from "../socket";
 import { confirmDialog } from "../utils/dialog";
 
-const DEFAULT_SETTINGS = {
-  questionTime: 20,
-  maxPlayers: 30,
-  allowLateJoin: true,
-  allowDuplicateNicknames: true,
-  autoNext: false,
-  autoNextDelay: 5,
-  baseScore: 100,
-  speedBonusEnabled: false,
-  speedBonusMax: 50,
-  noSubmitPenaltyEnabled: false,
-  noSubmitPenalty: 20,
-  randomQuestionOrder: false,
-  questionLimit: 0,
-  excludeUsedQuestions: false,
-  resetUsedQuestionsOnLobby: false,
-  setNames: [],
-};
-
 const RULES = {
   questionTime: [5, 300, "제한시간은 5~300초"],
   maxPlayers: [1, 1000, "최대 인원은 1~1000명"],
+  autoRevealDelay: [0, 60, "자동 정답 공개 대기는 0~60초"],
   autoNextDelay: [1, 60, "자동 넘김 대기는 1~60초"],
   baseScore: [1, 10000, "기본 점수는 1~10000점"],
   speedBonusMax: [0, 10000, "속도 보너스는 0~10000점"],
   noSubmitPenalty: [0, 10000, "미제출 감점은 0~10000점"],
   questionLimit: [0, 300, "출제 문제 수는 0~300개"],
+  teamCount: [2, 10, "조 수는 2~10개"],
+};
+
+// 켜고 끄는 설정에 딸린 숫자 칸: 꺼져 있으면 화면에서 숨기고 검사도 하지 않음
+const DEPENDS_ON = {
+  autoRevealDelay: "autoReveal",
+  autoNextDelay: "autoNext",
+  speedBonusMax: "speedBonusEnabled",
+  noSubmitPenalty: "noSubmitPenaltyEnabled",
+  teamCount: "teamMode",
 };
 
 function Toggle({ label, help, checked, onChange }) {
@@ -66,8 +58,8 @@ function NumberRow({ label, help, unit, value, onChange, disabled, error }) {
   );
 }
 
-function GameSettings({ settings, onSave, onBack }) {
-  const [form, setForm] = useState({ ...DEFAULT_SETTINGS, ...settings });
+function GameSettings({ settings, defaults = {}, onSave, onBack }) {
+  const [form, setForm] = useState({ ...defaults, ...settings });
   const [errors, setErrors] = useState({});
   const [saving, setSaving] = useState(false);
   const [sets, setSets] = useState([]);
@@ -97,6 +89,7 @@ function GameSettings({ settings, onSave, onBack }) {
   const validate = () => {
     const next = {};
     Object.entries(RULES).forEach(([key, [min, max, message]]) => {
+      if (DEPENDS_ON[key] && !form[DEPENDS_ON[key]]) return;
       const value = Number(form[key]);
       if (form[key] === "" || !Number.isFinite(value) || value < min || value > max) next[key] = message;
     });
@@ -108,8 +101,11 @@ function GameSettings({ settings, onSave, onBack }) {
     if (!validate()) return;
     setSaving(true);
     const payload = { ...form };
-    Object.keys(RULES).forEach((key) => {
-      payload[key] = Number(form[key]);
+    Object.entries(RULES).forEach(([key, [min, max]]) => {
+      const value = Number(form[key]);
+      // 꺼진 설정의 숨은 칸에 잘못된 값이 남아 있으면 기본값으로
+      const valid = form[key] !== "" && Number.isFinite(value) && value >= min && value <= max;
+      payload[key] = valid ? value : Number(defaults[key] ?? min);
     });
     const ok = await onSave(payload);
     setSaving(false);
@@ -118,7 +114,7 @@ function GameSettings({ settings, onSave, onBack }) {
 
   const reset = async () => {
     if (await confirmDialog("기본값으로 되돌릴까요? 저장을 눌러야 적용돼요.", "설정 초기화")) {
-      setForm({ ...DEFAULT_SETTINGS });
+      setForm({ ...defaults });
       setErrors({});
     }
   };
@@ -163,17 +159,27 @@ function GameSettings({ settings, onSave, onBack }) {
         <section className="group">
           <h2>진행</h2>
           <NumberRow label="기본 제한시간" help="문제별 시간이 없을 때 적용" unit="초" value={form.questionTime} onChange={set("questionTime")} error={errors.questionTime} />
+          <Toggle label="자동으로 정답 공개" help="끄면 진행자가 [정답 공개]를 누를 때 공개" checked={form.autoReveal} onChange={set("autoReveal")} />
+          {form.autoReveal && (
+            <NumberRow label="정답 공개 대기" help="제한시간이 끝나고 몇 초 뒤에 공개할지 (0이면 바로)" unit="초" value={form.autoRevealDelay} onChange={set("autoRevealDelay")} error={errors.autoRevealDelay} />
+          )}
           <Toggle label="자동으로 다음 문제" help="정답 공개 후 자동 진행" checked={form.autoNext} onChange={set("autoNext")} />
-          <NumberRow label="자동 넘김 대기" unit="초" value={form.autoNextDelay} onChange={set("autoNextDelay")} disabled={!form.autoNext} error={errors.autoNextDelay} />
+          {form.autoNext && (
+            <NumberRow label="자동 넘김 대기" unit="초" value={form.autoNextDelay} onChange={set("autoNextDelay")} error={errors.autoNextDelay} />
+          )}
         </section>
 
         <section className="group">
           <h2>점수</h2>
           <NumberRow label="정답 점수" unit="점" value={form.baseScore} onChange={set("baseScore")} error={errors.baseScore} />
           <Toggle label="빠른 정답 보너스" help="빨리 맞힐수록 추가 점수" checked={form.speedBonusEnabled} onChange={set("speedBonusEnabled")} />
-          <NumberRow label="최대 보너스" unit="점" value={form.speedBonusMax} onChange={set("speedBonusMax")} disabled={!form.speedBonusEnabled} error={errors.speedBonusMax} />
+          {form.speedBonusEnabled && (
+            <NumberRow label="최대 보너스" unit="점" value={form.speedBonusMax} onChange={set("speedBonusMax")} error={errors.speedBonusMax} />
+          )}
           <Toggle label="미제출 감점" help="밸런스게임에는 적용 안 됨" checked={form.noSubmitPenaltyEnabled} onChange={set("noSubmitPenaltyEnabled")} />
-          <NumberRow label="감점" unit="점" value={form.noSubmitPenalty} onChange={set("noSubmitPenalty")} disabled={!form.noSubmitPenaltyEnabled} error={errors.noSubmitPenalty} />
+          {form.noSubmitPenaltyEnabled && (
+            <NumberRow label="감점" unit="점" value={form.noSubmitPenalty} onChange={set("noSubmitPenalty")} error={errors.noSubmitPenalty} />
+          )}
         </section>
 
         <section className="group">
@@ -190,13 +196,21 @@ function GameSettings({ settings, onSave, onBack }) {
           <Toggle label="게임 중 입장 허용" checked={form.allowLateJoin} onChange={set("allowLateJoin")} />
           <Toggle label="같은 닉네임 허용" checked={form.allowDuplicateNicknames} onChange={set("allowDuplicateNicknames")} />
         </section>
+
+        <section className="group">
+          <h2>팀전</h2>
+          <Toggle label="팀전 모드" help="참가자가 대기실에서 조를 고르고, 조별 평균 점수로도 순위를 매겨요" checked={form.teamMode} onChange={set("teamMode")} />
+          {form.teamMode && (
+            <NumberRow label="조 수" help="조를 안 고른 사람은 게임 시작 때 인원이 적은 조로 자동 배정" unit="개" value={form.teamCount} onChange={set("teamCount")} error={errors.teamCount} />
+          )}
+        </section>
       </div>
 
       <footer className="admin-foot">
         <button className="btn btn-ghost" onClick={reset}>
           기본값으로
         </button>
-        <button className="btn btn-primary btn-lg" onClick={save} disabled={saving}>
+        <button className={saving ? "btn btn-primary btn-lg is-loading" : "btn btn-primary btn-lg"} onClick={save} disabled={saving}>
           {saving ? "저장 중…" : "저장"}
         </button>
       </footer>

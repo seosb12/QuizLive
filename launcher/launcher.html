@@ -91,6 +91,23 @@
     button:disabled { opacity: 0.45; cursor: not-allowed; }
 
     .start, .highlight { background: var(--accent) !important; color: var(--ink); border-color: var(--accent); }
+
+    /* 업데이트: [업데이트 확인]은 평소 버튼, [업데이트 받기]는 새 버전이 있을 때만 밝게 빛나며 활성화 */
+    .update.update-flash { color: var(--accent); border-color: var(--accent); }
+    .update-get:disabled { background: var(--surface-2); color: var(--muted); opacity: 0.6; }
+    .update-get.update-new {
+      background: var(--accent) !important;
+      color: var(--ink);
+      border-color: var(--accent);
+      animation: update-glow 1.8s ease-in-out infinite;
+    }
+    @keyframes update-glow {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(198, 255, 61, 0.45); }
+      50% { box-shadow: 0 0 0 8px rgba(198, 255, 61, 0); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .update-get.update-new { animation: none; }
+    }
     .stop { color: var(--danger); }
 
     #status { font-size: 22px; font-weight: 800; }
@@ -114,7 +131,8 @@
 
     #people { font-size: 22px; font-weight: 800; }
 
-    #updateText { white-space: pre-line; }
+    /* 메시지 속 줄바꿈을 화면에서도 줄바꿈으로 (글자는 textContent로 넣어서 HTML로 해석되지 않음) */
+    #updateText, #backupStatus, #url, #status, #cloudStatus, #people { white-space: pre-line; }
 
     .folder-path {
       font-size: 15px;
@@ -170,6 +188,10 @@
       <h2>관리자 PIN</h2>
       <p class="pin" id="adminPin">------</p>
       <p class="notice">이 PC가 아닌 기기(태블릿 등)에서 방을 만들 때 입력합니다. 런처를 켤 때마다 바뀌어요.</p>
+      <div class="button-row">
+        <button type="button" class="pin-new">PIN 새로 만들기</button>
+      </div>
+      <p class="notice" id="pinStatus">PIN이 다른 사람에게 알려졌다면 눌러서 바꾸세요. 예전 PIN으로 들어온 기기는 관리자에서 풀려요.</p>
     </section>
 
     <section class="card">
@@ -182,6 +204,7 @@
       <p id="updateText">업데이트를 확인하지 않았습니다.</p>
       <div class="button-row">
         <button class="update">업데이트 확인</button>
+        <button class="update-get" disabled>업데이트 받기</button>
       </div>
     </section>
 

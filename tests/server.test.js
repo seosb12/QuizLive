@@ -159,6 +159,116 @@ const ok = (c, m) => { assert.ok(c, m); pass++; console.log("  ✓", m); };
   await wait(150);
   ok(!srv.rooms[code].users.some((u) => u.nickname === "대기실이탈"), "대기실에서는 대기시간 후 제거");
 
+  // ── v3.1.0: 자동 정답 공개 + 동점자 공동 순위 ──
+  r = await p1.call("rejoinRoom", { roomCode: code, clientKey: "p1-key-0001" });
+  ok(r.defaultSettings && r.defaultSettings.autoReveal === false, "화면에 기본 설정값 전달 (기본은 자동 공개 꺼짐)");
+  r = await host.call("updateRoomSettings", {
+    settings: { ...r.settings, questionTime: 5, autoReveal: true, autoRevealDelay: 0, speedBonusEnabled: false, autoNext: false },
+  });
+  ok(r.success && r.settings.autoReveal === true, "자동 정답 공개 설정 저장");
+  const { autoRevealDelay, ...withoutDelay } = r.settings;
+  r = await host.call("updateRoomSettings", { settings: withoutDelay });
+  ok(r.success && r.settings.autoRevealDelay === 3, "예전 화면이 새 칸을 안 보내도 기본값(3초)으로 저장");
+  await host.call("updateRoomSettings", { settings: { ...r.settings, autoRevealDelay } });
+  r = await host.call("updateRoomSettings", { settings: { ...r.settings, autoRevealDelay: 61 } });
+  ok(!r.success, "자동 공개 대기 61초는 거부");
+
+  r = await host.call("startGame", {});
+  const qa = p1.last("showQuiz");
+  ok(r.success && qa.autoRevealAt >= qa.endsAt, "문제 화면에 자동 공개 시각 전달 (시간 종료 이후)");
+  await p1.call("submitAnswer", { selectedAnswer: 1 });
+  await p2b.call("submitAnswer", { selectedAnswer: 1 });
+  const beforeCount = p1.inbox.filter(([ev]) => ev === "showResult").length;
+  await wait(4000);
+  ok(srv.rooms[code].phase === "quiz", "제한시간 전에는 자동 공개 안 함");
+  await wait(2200);
+  ok(srv.rooms[code].phase === "result" && p1.inbox.filter(([ev]) => ev === "showResult").length === beforeCount + 1, "제한시간이 끝나면 방장이 안 눌러도 자동으로 정답 공개");
+  r = await host.call("revealAnswer", {});
+  ok(!r.success, "이미 공개된 문제는 다시 공개 안 됨");
+
+  const ranking = p1.last("showResult").ranking;
+  const r1 = ranking.find((u) => u.nickname === "철수");
+  const r2 = ranking.find((u) => u.nickname === "영희");
+  ok(r1.score === r2.score && r1.rank === 1 && r2.rank === 1, "점수가 같으면 공동 1위");
+  const below = ranking.filter((u) => u.score < r1.score);
+  ok(below.length > 0 && below.every((u) => u.rank === 2), "공동 1위 2명 다음은 2위");
+  await host.call("endGameNow", {});
+  ok(p1.last("gameEnd").ranking.find((u) => u.nickname === "영희").rank === 1, "최종 순위에도 공동 순위 적용");
+  await host.call("returnToLobby", {});
+
+  // ── v3.1.0: 팀전 · 미리보기 · 건너뛰기 · 점수 반영 시점 · 결과 ──
+  await add({ quizType: "ox", question: "두 번째 OX", correctAnswer: 1 }, "2부");
+  await add({ quizType: "ox", question: "세 번째 OX", correctAnswer: 1 }, "2부");
+  r = await p1.call("rejoinRoom", { roomCode: code, clientKey: "p1-key-0001" });
+  r = await host.call("updateRoomSettings", {
+    settings: { ...r.settings, autoReveal: false, teamMode: true, teamCount: 2, randomQuestionOrder: true, setNames: ["2부"], excludeUsedQuestions: false },
+  });
+  ok(r.success && r.settings.teamMode && r.settings.teamCount === 2, "팀전 설정 저장 (2개 조)");
+
+  r = await p1.call("chooseTeam", { team: 1 });
+  ok(r.success && host.last("updateUsers").find((u) => u.nickname === "철수").team === 1, "참가자가 1조 선택 → 모두에게 표시");
+  r = await p1.call("chooseTeam", { team: 3 });
+  ok(!r.success, "없는 조(3조)는 고를 수 없음");
+  r = await host.call("chooseTeam", { team: 1 });
+  ok(!r.success, "방장은 조를 고르지 않음");
+
+  r = await p1.call("previewGame", {});
+  ok(!r.success, "참가자는 문제 미리보기 불가");
+  const pv = await host.call("previewGame", {});
+  ok(pv.success && pv.quizzes.length === 3 && pv.random && pv.quizzes[0].answer, "진행자 문제 미리보기 (랜덤 순서·정답 포함)");
+  const pv2 = await host.call("previewGame", {});
+  ok(pv2.quizzes.map((q) => q.id).join() === pv.quizzes.map((q) => q.id).join(), "다시 열어도 같은 순서 (다시 섞기 전까지)");
+
+  r = await host.call("startGame", {});
+  let q = p1.last("showQuiz");
+  ok(r.success && q.id === pv.quizzes[0].id, "미리보기에서 본 순서대로 게임 시작");
+  ok(srv.rooms[code].users.filter((u) => u.role === "player").every((u) => u.team === 1 || u.team === 2), "조를 안 고른 참가자는 자동으로 조 배정");
+  r = await p1.call("chooseTeam", { team: 2 });
+  ok(!r.success, "게임 중에는 조 변경 불가");
+
+  await p1.call("submitAnswer", { selectedAnswer: 1 });
+  ok(host.last("updateUsers").find((u) => u.nickname === "철수").score === 0, "제출 직후에는 점수가 안 바뀜 (정답 여부 비공개)");
+  r = await p1.call("skipQuiz", {});
+  ok(!r.success, "참가자는 문제 건너뛰기 불가");
+  const skippedId = q.id;
+  r = await host.call("skipQuiz", {});
+  q = p1.last("showQuiz");
+  ok(r.success && q.quizNumber === 2, "진행자가 문제 건너뛰기 → 다음 문제");
+  ok(srv.rooms[code].users.find((u) => u.nickname === "철수").score === 0, "건너뛴 문제는 맞혔어도 점수 없음");
+  ok(!srv.rooms[code].usedQuizIds.includes(skippedId), "건너뛴 문제는 출제 기록에 안 남음");
+
+  await p1.call("submitAnswer", { selectedAnswer: 1 });
+  await p2b.call("submitAnswer", { selectedAnswer: 2 });
+  await host.call("revealAnswer", {});
+  const resT = p1.last("showResult");
+  ok(resT.users.find((u) => u.nickname === "철수").score === 100, "정답 공개 때 점수 반영");
+  ok(Array.isArray(resT.teamRanking) && resT.teamRanking.some((t) => t.name === "1조"), "정답 공개 화면에 팀 순위");
+  const team1 = resT.teamRanking.find((t) => t.team === 1);
+  ok(team1.score === Math.round(team1.members.reduce((s, m) => s + m.score, 0) / team1.members.length), "팀 점수 = 팀원 평균");
+
+  r = await p1.call("getResultStats", {});
+  ok(!r.success, "참가자는 정답률 조회 불가");
+  await host.call("nextQuiz", {});
+  await host.call("revealAnswer", {});
+  r = await host.call("nextQuiz", {});
+  ok(r.gameEnd && p1.last("gameEnd").teamRanking.length >= 1, "최종 결과에 팀 순위");
+
+  r = await host.call("getResultStats", {});
+  ok(r.success && r.stats.length === 2 && r.stats[0].rate <= r.stats[1].rate, "문제별 정답률: 건너뛴 문제 빼고 낮은 순");
+  ok(r.stats.some((s) => s.topWrong === "X"), "가장 많이 고른 오답 표시");
+  r = await p1.call("exportResult", {});
+  ok(!r.success, "참가자는 결과 엑셀 저장 불가");
+  r = await host.call("exportResult", {});
+  const { readWorkbook } = require("../server/xlsx");
+  const book = readWorkbook(Buffer.from(r.data, "base64"));
+  ok(r.success && /^퀴즈결과_.*\.xlsx$/.test(r.fileName), "진행자가 누르면 결과 엑셀 생성");
+  ok(book.map((sh) => sh.name).join() === "순위,팀 순위,문제별 정답률,답안", "결과 엑셀: 순위·팀 순위·정답률·답안 시트");
+  const answers = book.find((sh) => sh.name === "답안").rows;
+  ok(answers[1][1] === "(건너뜀)" && answers.some((row) => row[0] === "철수" && row[2].startsWith("O")), "답안 시트에 건너뜀·정답 여부 표시");
+
+  await host.call("returnToLobby", {});
+  await host.call("updateRoomSettings", { settings: { ...srv.rooms[code].settings, teamMode: false, randomQuestionOrder: false, setNames: [] } });
+
   // 시간 초과 제출
   // (endsAt 조작으로 확인)
   // 원격 관리자 PIN 로그인

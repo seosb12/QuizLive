@@ -1,0 +1,8 @@
+{
+  "name": "safety-quiz",
+  "private": true,
+  "description": "SAFETY QUIZ 저장소 전체 명령 (테스트 실행용)",
+  "scripts": {
+    "test": "node tests/server.test.js && node --no-warnings tests/sets.test.js && node --no-warnings tests/security.test.js && node --no-warnings tests/persist.test.js"
+  }
+}

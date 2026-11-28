@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import confetti from "canvas-confetti";
 import { choicesOf, useCountdown } from "../utils/hooks";
 import { QuizMedia, QuizMeta } from "./QuizParts";
+import { TeamBoard } from "./Final";
+import { CountUp, Dots } from "./Motion";
 
 function formatAnswer(result, answer) {
   if (answer === null || answer === undefined || answer === "") return "미제출";
@@ -68,8 +70,10 @@ function HostResult({ result, onNext, onEndGame, onKick }) {
                       <span style={{ transform: `scaleX(${pct / 100})` }} />
                     </span>
                     <span className="num val">
-                      {count}
-                      <small>명 · {pct}%</small>
+                      <CountUp value={count} duration={700} />
+                      <small>
+                        명 · <CountUp value={pct} duration={700} className="" />%
+                      </small>
                     </span>
                   </div>
                 );
@@ -84,7 +88,7 @@ function HostResult({ result, onNext, onEndGame, onKick }) {
           <ol>
             {top.map((user, index) => (
               <li key={user.id}>
-                <span className="num rank">{index + 1}</span>
+                <span className="num rank">{user.rank ?? index + 1}</span>
                 <span className="name">{user.nickname}</span>
                 {!isBalance && earned[user.id] ? (
                   <span className={earned[user.id] > 0 ? "num delta up" : "num delta down"}>
@@ -94,7 +98,7 @@ function HostResult({ result, onNext, onEndGame, onKick }) {
                 ) : (
                   <span />
                 )}
-                <span className="num score">{user.score}</span>
+                <CountUp value={user.score} className="num score" />
                 <button
                   type="button"
                   className="kick"
@@ -107,6 +111,7 @@ function HostResult({ result, onNext, onEndGame, onKick }) {
               </li>
             ))}
           </ol>
+          <TeamBoard teamRanking={result.teamRanking} compact />
         </aside>
       </section>
 
@@ -118,7 +123,7 @@ function HostResult({ result, onNext, onEndGame, onKick }) {
               게임 종료
             </button>
           )}
-          <button className="btn btn-primary btn-lg" onClick={next} disabled={busy}>
+          <button className={busy ? "btn btn-primary btn-lg is-loading" : "btn btn-primary btn-lg"} onClick={next} disabled={busy}>
             {result.isLastQuiz ? "최종 순위 보기" : "다음 문제"}
           </button>
         </div>
@@ -130,6 +135,7 @@ function HostResult({ result, onNext, onEndGame, onKick }) {
 function PlayerResult({ result, myId }) {
   const me = result.users.find((user) => user.id === myId);
   const isBalance = result.quizType === "balance";
+  const myTeam = me && result.teamRanking ? result.teamRanking.find((t) => t.members.some((m) => m.id === me.id)) : null;
   const answered = me && me.selectedAnswer !== null && me.selectedAnswer !== undefined;
 
   let verdict = "missed";
@@ -163,7 +169,7 @@ function PlayerResult({ result, myId }) {
     <main className={`screen player verdict-screen v-${verdict}`}>
       <QuizMeta quiz={result} />
 
-      <section className="verdict">
+      <section className="verdict flip-in">
         <div className="verdict-icon" aria-hidden="true" />
         <h1>{headline}</h1>
         {answered && <p className="mine">내 답 · {formatAnswer(result, me.selectedAnswer)}</p>}
@@ -189,15 +195,24 @@ function PlayerResult({ result, myId }) {
                 <span className="track">
                   <span style={{ transform: `scaleX(${pct / 100})` }} />
                 </span>
-                <span className="num val">{pct}%</span>
+                <span className="num val">
+                  <CountUp value={pct} duration={700} className="" />%
+                </span>
               </div>
             );
           })}
         </div>
       )}
 
+      {myTeam && (
+        <p className="me-chip">
+          {myTeam.name} · 팀 {myTeam.rank}위 ({myTeam.score}점)
+        </p>
+      )}
+
       <p className="status">
         {result.autoNext ? "곧 다음 문제로 넘어가요" : "진행자가 다음 문제로 넘어가길 기다리는 중"}
+        <Dots />
       </p>
     </main>
   );

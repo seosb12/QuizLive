@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { choicesOf, useCountdown } from "../utils/hooks";
 import { QuizMedia, QuizMeta, TimerBar, TimerRing } from "./QuizParts";
+import { CountUp, Dots, SuccessCheck } from "./Motion";
 
-function HostQuiz({ quiz, users, onReveal, onEndGame }) {
+function HostQuiz({ quiz, users, onReveal, onSkip, onEndGame }) {
   const remainingMs = useCountdown(quiz.endsAt, quiz.serverNow);
   const players = users.filter((user) => user.role === "player");
   const submitted = players.filter((user) => user.submitted).length;
@@ -10,6 +11,8 @@ function HostQuiz({ quiz, users, onReveal, onEndGame }) {
   const timeUp = remainingMs <= 0;
   const choices = choicesOf(quiz);
   const [busy, setBusy] = useState(false);
+  // 자동 정답 공개를 켰으면 남은 시간 안내
+  const revealMs = useCountdown(quiz.autoRevealAt, quiz.serverNow);
 
   const reveal = async () => {
     setBusy(true);
@@ -45,7 +48,7 @@ function HostQuiz({ quiz, users, onReveal, onEndGame }) {
       <footer className="stage-bottom">
         <div className="submit-meter">
           <span className="num">
-            {submitted}
+            <CountUp value={submitted} duration={300} />
             <small> / {players.length}</small>
           </span>
           <span className="muted">제출</span>
@@ -54,11 +57,19 @@ function HostQuiz({ quiz, users, onReveal, onEndGame }) {
           </div>
         </div>
         <div className="stage-actions">
+          {quiz.autoRevealAt && (
+            <span className="muted">
+              {timeUp ? `${Math.ceil(revealMs / 1000)}초 후 자동으로 ${quiz.quizType === "balance" ? "결과" : "정답"} 공개` : "시간이 끝나면 자동으로 공개돼요"}
+            </span>
+          )}
           <button className="btn btn-ghost" onClick={onEndGame}>
             게임 종료
           </button>
+          <button className="btn btn-ghost" onClick={onSkip} disabled={busy}>
+            문제 건너뛰기
+          </button>
           <button
-            className={timeUp || allIn ? "btn btn-primary btn-lg attention" : "btn btn-primary btn-lg"}
+            className={["btn btn-primary btn-lg", (timeUp || allIn) && !busy && "attention", busy && "is-loading"].filter(Boolean).join(" ")}
             onClick={reveal}
             disabled={busy}
           >
@@ -146,12 +157,20 @@ function PlayerQuiz({ quiz, myAnswer, onSubmit }) {
         </form>
       )}
 
+      {/* success check: 답을 내면 원과 체크가 그려짐 */}
+      {submitted && (
+        <div className="submitted-mark">
+          <SuccessCheck />
+        </div>
+      )}
+
       <p className={submitted ? "status done" : timeUp ? "status over" : "status"}>
-        {submitted
-          ? quiz.quizType === "balance"
-            ? "선택 완료! 결과 공개를 기다리는 중"
-            : "제출 완료! 정답 공개를 기다리는 중"
-          : timeUp
+        {submitted ? (
+          <>
+            {quiz.quizType === "balance" ? "선택 완료! 결과 공개를 기다리는 중" : "제출 완료! 정답 공개를 기다리는 중"}
+            <Dots />
+          </>
+        ) : timeUp
             ? "시간 종료"
             : choices.length > 0
               ? "누르면 바로 제출돼요"
@@ -161,10 +180,10 @@ function PlayerQuiz({ quiz, myAnswer, onSubmit }) {
   );
 }
 
-function Quiz({ quiz, users, isHost, myAnswer, onSubmit, onReveal, onEndGame }) {
+function Quiz({ quiz, users, isHost, myAnswer, onSubmit, onReveal, onSkip, onEndGame }) {
   // key로 문제마다 새로 그려서 이전 문제의 입력값이 남지 않게 합니다
   return isHost ? (
-    <HostQuiz key={quiz.id + "-" + quiz.quizNumber} quiz={quiz} users={users} onReveal={onReveal} onEndGame={onEndGame} />
+    <HostQuiz key={quiz.id + "-" + quiz.quizNumber} quiz={quiz} users={users} onReveal={onReveal} onSkip={onSkip} onEndGame={onEndGame} />
   ) : (
     <PlayerQuiz key={quiz.id + "-" + quiz.quizNumber} quiz={quiz} myAnswer={myAnswer} onSubmit={onSubmit} />
   );

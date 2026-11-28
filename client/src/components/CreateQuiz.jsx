@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import socket, { API_BASE, getAdminToken, mediaSrc, request } from "../socket";
 import { confirmDialog, notify, promptText, toast } from "../utils/dialog";
+import { downloadBase64 } from "../utils/download";
 import { QUIZ_TYPE_LABEL } from "../utils/hooks";
 
 const EMPTY = {
@@ -158,6 +159,15 @@ function CreateQuiz({ onBack }) {
     return undefined;
   };
 
+  // 팀원에게 나눠줄 빈 엑셀 양식 (예시 4줄 + 작성법)
+  const downloadTemplate = async () => {
+    const res = await request("getTemplate");
+    if (!res.success) return notify(res.message, "양식을 만들지 못했어요");
+    downloadBase64(res.fileName, res.data);
+    toast("엑셀 양식을 내려받았어요. 작성해서 문제 폴더에 넣으면 세트로 나타나요");
+    return undefined;
+  };
+
   const deleteSet = async () => {
     if (!setName) return;
     const ok = await confirmDialog(
@@ -265,6 +275,8 @@ function CreateQuiz({ onBack }) {
       return;
     }
 
+    // 다시 시도해서 저장에 성공하면 이전 실패 안내(예: 엑셀에서 열려 있음)를 지움
+    setError("");
     await loadSet(setName);
     loadSets();
     toast(form.id ? "문제를 수정했어요" : "문제를 저장했어요");
@@ -337,6 +349,9 @@ function CreateQuiz({ onBack }) {
           </button>
           <button className="btn btn-ghost btn-sm danger-text" onClick={deleteSet} disabled={!setName}>
             세트 삭제
+          </button>
+          <button className="btn btn-ghost btn-sm" onClick={downloadTemplate}>
+            엑셀 양식 받기
           </button>
         </div>
         {folder && (
@@ -483,7 +498,7 @@ function CreateQuiz({ onBack }) {
 
           {error && <p className="form-error">{error}</p>}
 
-          <button className="btn btn-primary btn-lg" onClick={save} disabled={saving || uploading}>
+          <button className={saving ? "btn btn-primary btn-lg is-loading" : "btn btn-primary btn-lg"} onClick={save} disabled={saving || uploading}>
             {saving ? "저장 중…" : form.id ? "수정 저장" : "문제 저장"}
           </button>
         </section>

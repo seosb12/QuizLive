@@ -9,13 +9,20 @@ const os = require("os");
 const crypto = require("crypto");
 const multer = require("multer");
 const { createQuizStore } = require("./quizSets");
+const { recordQuizResult, buildStats, buildResultWorkbook, resultFileName } = require("./results");
+const { teamName, isValidTeam, smallestTeam, assignMissingTeams, getTeamRanking } = require("./teams");
+const { createRoomPersistence } = require("./persist");
 const {
-  ADMIN_PIN,
+  getAdminPin,
+  changeAdminPin,
+  joinLockMessage,
+  recordJoinFail,
   isLocalRequest,
   isLauncherRequest,
   rejectLauncherRequest,
   clientIp,
   isAdminHttp,
+  isValidAdminToken,
   tryAdminPin,
   applyHttpSecurity,
   socketAllowRequest,
@@ -200,6 +207,8 @@ const DEFAULT_SETTINGS = {
   maxPlayers: 30,
   allowLateJoin: true,
   allowDuplicateNicknames: true,
+  autoReveal: false, // 제한시간이 끝나면 자동으로 정답 공개
+  autoRevealDelay: 3, // 시간 종료 후 몇 초 뒤에 공개할지
   autoNext: false,
   autoNextDelay: 5,
   baseScore: 100,
@@ -212,6 +221,8 @@ const DEFAULT_SETTINGS = {
   excludeUsedQuestions: false,
   resetUsedQuestionsOnLobby: false,
   setNames: [], // 출제할 문제 세트 (비어 있으면 전체)
+  teamMode: false, // 팀전: 참가자가 조를 골라 조별 평균 점수로도 순위
+  teamCount: 4,
 };
 
 function loadSavedGameSettings() {
@@ -240,6 +251,7 @@ let setsChangedTimer = null;
 function notifySetsChanged() {
   clearTimeout(setsChangedTimer);
   setsChangedTimer = setTimeout(() => {
+    Object.values(rooms).forEach((room) => clearPreparedList(room));
     for (const [, client] of io.of("/").sockets) {
       if (client.data.isAdmin) client.emit("setsChanged");
     }
@@ -449,6 +461,7 @@ function publicUser(user) {
     score: user.score,
     submitted: user.submitted,
     connected: user.connected,
+    team: user.team ?? null,
   };
 }
 
@@ -456,10 +469,17 @@ function publicUsers(room) {
   return room.users.map(publicUser);
 }
 
+// 점수가 같으면 같은 등수, 다음 사람은 바로 다음 등수 (예: 100, 100, 80점 → 1위, 1위, 2위)
 function getRanking(room) {
-  return getPlayers(room)
+  const sorted = getPlayers(room)
     .map(publicUser)
     .sort((a, b) => b.score - a.score || a.nickname.localeCompare(b.nickname, "ko"));
+
+  let rank = 0;
+  return sorted.map((user, index) => {
+    if (index === 0 || user.score !== sorted[index - 1].score) rank += 1;
+    return { ...user, rank, teamName: user.team ? teamName(user.team) : "" };
+  });
 }
 
 // user.id  : 화면에 보여주고 다른 사람에게도 전송되는 공개 ID
@@ -487,10 +507,15 @@ function broadcastUsers(roomCode) {
   if (room) io.to(roomCode).emit("updateUsers", publicUsers(room));
 }
 
+// 자동 정답 공개·자동 다음 문제 예약을 모두 취소
 function clearAutoNextTimer(room) {
   if (room.autoNextTimer) {
     clearTimeout(room.autoNextTimer);
     room.autoNextTimer = null;
+  }
+  if (room.autoRevealTimer) {
+    clearTimeout(room.autoRevealTimer);
+    room.autoRevealTimer = null;
   }
 }
 
@@ -543,6 +568,7 @@ function getSafeQuiz(room) {
     totalQuiz: room.quizList.length,
     timeLimit: room.currentTimeLimit,
     endsAt: room.currentQuizEndAt,
+    autoRevealAt: room.autoRevealAt || null,
   };
 }
 
@@ -575,6 +601,24 @@ function startCurrentQuiz(roomCode) {
   room.users.forEach((user) => {
     user.submitted = false;
   });
+
+  // 자동 정답 공개: 제한시간이 끝나고 설정한 초가 지나면 정답 공개
+  // (늦게 도착한 답안을 받아주는 여유 시간보다 빨리 공개하지는 않음)
+  room.autoRevealAt = null;
+  if (room.settings.autoReveal) {
+    const waitMs = Math.max(room.settings.autoRevealDelay * 1000, SUBMIT_GRACE_MS);
+    room.autoRevealAt = room.currentQuizEndAt + waitMs;
+    const quizIndex = room.currentQuizIndex;
+    room.autoRevealTimer = setTimeout(() => {
+      const latest = rooms[roomCode];
+      if (!latest || latest.phase !== "quiz" || latest.currentQuizIndex !== quizIndex) return;
+      try {
+        revealCurrentQuiz(roomCode);
+      } catch (error) {
+        console.error("자동 정답 공개 오류", error);
+      }
+    }, room.autoRevealAt - Date.now());
+  }
 
   room.currentQuiz = getSafeQuiz(room);
 
@@ -647,6 +691,7 @@ function getResultData(room) {
     answerStats,
     users,
     ranking: getRanking(room),
+    teamRanking: getTeamRanking(room, getPlayers(room)),
     isLastQuiz: room.currentQuizIndex >= room.quizList.length - 1,
     autoNext: room.settings.autoNext,
     autoNextDelay: room.settings.autoNextDelay,
@@ -664,8 +709,44 @@ function endGame(roomCode) {
   room.gameStarted = false;
   room.currentQuiz = null;
   room.finalRanking = getRanking(room);
+  room.finalTeamRanking = getTeamRanking(room, getPlayers(room));
 
-  io.to(roomCode).emit("gameEnd", { ranking: room.finalRanking });
+  io.to(roomCode).emit("gameEnd", { ranking: room.finalRanking, teamRanking: room.finalTeamRanking });
+}
+
+// 정답 공개 (방장이 버튼을 눌렀을 때, 또는 자동 정답 공개 시간이 됐을 때)
+function revealCurrentQuiz(roomCode) {
+  const room = rooms[roomCode];
+  if (!room || room.phase !== "quiz") return;
+
+  const quiz = room.quizList[room.currentQuizIndex];
+  room.phase = "result";
+
+  // 점수는 정답 공개 때 더함 (제출 직후 점수가 바뀌면 정답 여부가 새어 나가므로)
+  getPlayers(room).forEach((user) => {
+    const answer = room.answers[user.id];
+    if (answer) user.score += answer.earnedScore;
+  });
+  applyNoSubmitPenalty(room, quiz);
+  recordQuizResult(room, quiz, getPlayers(room));
+
+  clearAutoNextTimer(room);
+  room.autoRevealAt = null;
+  room.autoNextAt = null;
+
+  if (room.settings.autoNext) {
+    room.autoNextAt = Date.now() + room.settings.autoNextDelay * 1000;
+    room.autoNextTimer = setTimeout(() => {
+      try {
+        moveToNextQuiz(roomCode);
+      } catch (error) {
+        console.error("자동 넘김 오류", error);
+      }
+    }, room.settings.autoNextDelay * 1000);
+  }
+
+  broadcastUsers(roomCode);
+  io.to(roomCode).emit("showResult", getResultData(room));
 }
 
 function moveToNextQuiz(roomCode) {
@@ -749,6 +830,7 @@ function getRoomSnapshot(room, user) {
     nickname: user.nickname,
     isHost: user.role === "host",
     settings: room.settings,
+    defaultSettings: DEFAULT_SETTINGS, // 게임 설정 화면의 "기본값으로" 버튼용 (화면에 기본값을 따로 두지 않도록)
     users: publicUsers(room),
     phase: room.phase,
     currentQuiz: room.phase === "quiz" && room.currentQuiz ? quizPayload(room) : null,
@@ -756,35 +838,41 @@ function getRoomSnapshot(room, user) {
     myAnswer: room.answers[user.id] ? { selectedAnswer: room.answers[user.id].selectedAnswer } : null,
     result: room.phase === "result" ? getResultData(room) : null,
     ranking: room.phase === "final" ? room.finalRanking || getRanking(room) : null,
+    teamRanking: room.phase === "final" ? room.finalTeamRanking || getTeamRanking(room, getPlayers(room)) : null,
   };
 }
 
 const SETTING_RULES = {
   questionTime: [5, 300, "제한시간은 5초 이상 300초 이하로 설정하세요."],
   maxPlayers: [1, 1000, "최대 참가자 수는 1명 이상 1000명 이하로 설정하세요."],
+  autoRevealDelay: [0, 60, "자동 정답 공개 대기시간은 0초 이상 60초 이하로 설정하세요."],
   autoNextDelay: [1, 60, "자동 넘김 대기시간은 1초 이상 60초 이하로 설정하세요."],
   baseScore: [1, 10000, "문제당 점수는 1점 이상 10000점 이하로 설정하세요."],
   speedBonusMax: [0, 10000, "빠른 정답 추가점수는 0점 이상 10000점 이하로 설정하세요."],
   noSubmitPenalty: [0, 10000, "미제출 감점은 0점 이상 10000점 이하로 설정하세요."],
   questionLimit: [0, 300, "출제 문제 수는 0개 이상 300개 이하로 설정하세요."],
+  teamCount: [2, 10, "조 수는 2개 이상 10개 이하로 설정하세요."],
 };
 
 const BOOLEAN_SETTINGS = [
   "allowLateJoin",
   "allowDuplicateNicknames",
+  "autoReveal",
   "autoNext",
   "speedBonusEnabled",
   "noSubmitPenaltyEnabled",
   "randomQuestionOrder",
   "excludeUsedQuestions",
   "resetUsedQuestionsOnLobby",
+  "teamMode",
 ];
 
 function validateSettings(input = {}) {
   const settings = {};
 
   for (const [key, [min, max, message]] of Object.entries(SETTING_RULES)) {
-    const value = Number(input[key]);
+    // 예전 화면이 새 설정 칸을 안 보내도 기본값으로 처리
+    const value = Number(input[key] ?? DEFAULT_SETTINGS[key]);
     if (!Number.isFinite(value) || value < min || value > max) return { error: message };
     settings[key] = Math.round(value);
   }
@@ -817,7 +905,7 @@ app.get("/api/launcher-status", (req, res) => {
 
   res.json({
     success: true,
-    adminPin: ADMIN_PIN,
+    adminPin: getAdminPin(),
     totalPlayers: roomList.reduce((sum, room) => sum + room.playerCount, 0),
     roomCount: roomList.length,
     rooms: roomList,
@@ -841,6 +929,34 @@ app.post("/api/public-url", (req, res) => {
   }
 
   res.json({ success: true });
+});
+
+// 런처의 [PIN 새로 만들기]: PIN을 바꾸고, 예전 PIN으로 관리자가 된 다른 기기는 관리자 해제
+app.post("/api/admin-pin", (req, res) => {
+  if (!isLauncherRequest(req)) {
+    res.status(404).end();
+    return;
+  }
+
+  try {
+    changeAdminPin(req.body?.pin);
+  } catch (error) {
+    res.status(400).json({ success: false, message: error.message });
+    return;
+  }
+
+  let revoked = 0;
+  for (const [, client] of io.of("/").sockets) {
+    if (client.data.isAdmin && !isLocalRequest(client.handshake.address, client.handshake.headers)) {
+      client.data.isAdmin = false;
+      client.data.adminToken = null;
+      client.emit("adminStatus", { isAdmin: false });
+      revoked += 1;
+    }
+  }
+
+  console.log(`관리자 PIN을 새로 만들었습니다. (다른 기기 관리자 ${revoked}명 해제)`);
+  res.json({ success: true, revoked });
 });
 
 // ─────────────────────────────────────────────
@@ -934,9 +1050,23 @@ io.on("connection", (socket) => {
     socket.join(room.code);
   };
 
-  on("adminLogin", ({ pin }, reply) => {
+  on("adminLogin", ({ pin, token: savedToken }, reply) => {
     if (socket.data.isAdmin) {
       reply({ success: true, adminToken: socket.data.adminToken || null });
+      return;
+    }
+
+    // 재연결: PIN을 맞혔을 때 받은 관리자 확인증(토큰)을 다시 내밀면 PIN 없이 관리자로 복귀
+    if (savedToken !== undefined) {
+      if (!isValidAdminToken(savedToken)) {
+        reply({ success: false, tokenExpired: true, message: "관리자 확인이 만료됐어요. PIN을 다시 입력하세요." });
+        return;
+      }
+      socket.data.isAdmin = true;
+      socket.data.adminToken = String(savedToken);
+      socket.emit("adminStatus", { isAdmin: true });
+      socket.emit("publicUrl", publicUrl);
+      reply({ success: true, adminToken: String(savedToken) });
       return;
     }
 
@@ -982,10 +1112,16 @@ io.on("connection", (socket) => {
         settings: { ...savedGameSettings },
         autoNextTimer: null,
         autoNextAt: null,
+        autoRevealTimer: null,
+        autoRevealAt: null,
         quizList: [],
         usedQuizIds: [],
         finalRanking: null,
         bannedKeys: new Set(),
+        history: [],
+        finalTeamRanking: null,
+        preparedQuizList: null,
+        preparedKey: null,
       };
 
       const host = { id: makePublicId(), key, nickname: name, role: "host", score: 0, submitted: false };
@@ -1005,7 +1141,15 @@ io.on("connection", (socket) => {
     const name = cleanNickname(nickname);
     const key = cleanClientKey(clientKey);
 
-    if (!room) return reply({ success: false, message: "방이 존재하지 않습니다. 참여코드를 확인하세요." });
+    // 참여코드를 무작위로 계속 넣어 남의 방에 들어오는 것을 막음 (security.js)
+    const locked = joinLockMessage(socket.data.ip, socket.data.joinFails || 0);
+    if (locked) return reply({ success: false, message: locked });
+
+    if (!room) {
+      socket.data.joinFails = (socket.data.joinFails || 0) + 1;
+      recordJoinFail(socket.data.ip);
+      return reply({ success: false, message: "방이 존재하지 않습니다. 참여코드를 확인하세요." });
+    }
     if (!name) return reply({ success: false, message: "닉네임을 입력하세요." });
     if (!key) return reply({ success: false, message: "잘못된 접속 정보입니다. 새로고침해주세요." });
 
@@ -1037,7 +1181,8 @@ io.on("connection", (socket) => {
       return reply({ success: false, message: "이미 사용 중인 닉네임입니다." });
     }
 
-    const player = { id: makePublicId(), key, nickname: name, role: "player", score: 0, submitted: false };
+    const player = { id: makePublicId(), key, nickname: name, role: "player", score: 0, submitted: false, team: null };
+    if (room.settings.teamMode && room.gameStarted) player.team = smallestTeam(room, getPlayers(room));
     room.users.push(player);
     attach(room, player);
 
@@ -1055,9 +1200,11 @@ io.on("connection", (socket) => {
 
     attach(room, user);
     if (user.role === "host") {
-      socket.data.isAdmin = true;
-      socket.emit("adminStatus", { isAdmin: true });
-      socket.emit("publicUrl", publicUrl);
+      // 방장 자리로 돌아와도 관리자 권한은 따로 확인 (서버 PC이거나, 지금 PIN으로 받은 확인증이 있어야 함)
+      // → PIN을 새로 만들면 예전 PIN으로 방을 만든 기기는 새로고침해도 관리자로 돌아오지 못함
+      //   (방 진행은 계속 가능, 문제 관리처럼 정답이 보이는 기능만 새 PIN 필요)
+      socket.emit("adminStatus", { isAdmin: Boolean(socket.data.isAdmin) });
+      if (socket.data.isAdmin) socket.emit("publicUrl", publicUrl);
       io.to(room.code).emit("hostStatus", { connected: true });
     }
 
@@ -1083,9 +1230,16 @@ io.on("connection", (socket) => {
     ctx.room.settings = next;
     savedGameSettings = { ...next };
     saveGameSettings(savedGameSettings);
+    clearPreparedList(ctx.room);
+
+    // 조 수를 줄였으면 없어진 조에 있던 참가자는 조 선택 해제
+    getPlayers(ctx.room).forEach((user) => {
+      if (user.team && !isValidTeam(ctx.room, user.team)) user.team = null;
+    });
 
     reply({ success: true, settings: next });
     io.to(ctx.roomCode).emit("updateSettings", next);
+    broadcastUsers(ctx.roomCode);
   });
 
   // ── 문제 세트 (엑셀 파일) ──────────────────
@@ -1109,6 +1263,9 @@ io.on("connection", (socket) => {
       }),
     { admin: true }
   );
+
+  on("getTemplate", (payload, reply) =>
+    setTask(reply, () => ({ fileName: "문제세트_양식.xlsx", data: quizStore.templateBuffer().toString("base64") })), { admin: true });
 
   on("createSet", ({ name }, reply) => setTask(reply, () => ({ name: quizStore.create(name) })), { admin: true });
 
@@ -1182,42 +1339,124 @@ io.on("connection", (socket) => {
     if (!ctx) return;
     const { room, roomCode } = ctx;
 
-    let quizzes;
+    // 미리보기로 순서를 확인했고 그 뒤 설정·세트가 안 바뀌었으면 그 순서 그대로
+    let quizList;
     let skipped = [];
-    try {
-      ({ quizzes, skipped } = quizStore.collect(room.settings.setNames || []));
-    } catch (error) {
-      return reply({ success: false, message: error.message });
+    if (room.preparedQuizList && room.preparedKey === preparedKeyOf(room)) {
+      ({ quizList, skipped } = room.preparedQuizList);
+    } else {
+      const built = buildQuizList(room);
+      if (built.error) return reply({ success: false, message: built.error });
+      ({ quizList, skipped } = built);
     }
-    if (quizzes.length === 0) {
-      return reply({
-        success: false,
-        message: room.settings.setNames?.length
-          ? "고른 문제 세트에 문제가 없습니다. 게임 설정에서 세트를 확인하세요."
-          : "저장된 문제가 없습니다. 문제 관리에서 세트를 만들고 문제를 추가하세요.",
-      });
-    }
-
-    const quizList = makeGameQuizList(quizzes, room.settings, room.usedQuizIds);
-    if (quizList.length === 0) {
-      return reply({
-        success: false,
-        message: "출제 가능한 새 문제가 없습니다. 출제 기록을 초기화하거나 '이미 출제한 문제 제외'를 꺼주세요.",
-      });
-    }
+    clearPreparedList(room);
 
     clearAutoNextTimer(room);
     room.gameStarted = true;
     room.currentQuizIndex = 0;
-    room.quizList = quizList;
+    room.quizList = quizList.map((quiz) => ({ ...quiz }));
     room.finalRanking = null;
+    room.finalTeamRanking = null;
+    room.history = [];
     room.users.forEach((user) => {
       user.score = 0;
       user.submitted = false;
     });
+    assignMissingTeams(room, getPlayers(room));
 
     reply({ success: true, skipped });
+    broadcastUsers(roomCode);
     startCurrentQuiz(roomCode);
+  });
+
+  // ── 게임 시작 전 문제 미리보기 ──
+  // 랜덤 순서여도 여기서 정한 순서로 게임이 시작됨 ([다시 섞기]를 누르면 새로 정함)
+  // 모든 세트의 문제와 정답이 보이므로 방장이면서 관리자일 때만
+  on(
+    "previewGame",
+    ({ reshuffle } = {}, reply) => {
+      const ctx = requireHost(reply);
+      if (!ctx) return;
+      const { room } = ctx;
+      if (room.gameStarted) return reply({ success: false, message: "게임이 진행 중입니다." });
+
+      if (reshuffle || !room.preparedQuizList || room.preparedKey !== preparedKeyOf(room)) {
+        const built = buildQuizList(room);
+        if (built.error) return reply({ success: false, message: built.error });
+        room.preparedQuizList = built;
+        room.preparedKey = preparedKeyOf(room);
+      }
+
+      const { quizList, skipped } = room.preparedQuizList;
+      reply({
+        success: true,
+        skipped,
+        random: Boolean(room.settings.randomQuestionOrder),
+        quizzes: quizList.map((quiz, index) => ({
+          number: index + 1,
+          id: quiz.id,
+          setName: quiz.setName || "",
+          question: quiz.question,
+          quizType: quiz.quizType || "multiple",
+          category: quiz.category || "",
+          answer: correctAnswerText(quiz),
+          timeLimit: getQuizTime(quiz, room),
+          hasMedia: Boolean(quiz.mediaUrl),
+        })),
+      });
+    },
+    { admin: true }
+  );
+
+  // ── 게임 중 문제 건너뛰기 (점수 없이 다음 문제로) ──
+  on("skipQuiz", (payload, reply) => {
+    const ctx = requireHost(reply);
+    if (!ctx) return;
+    const { room, roomCode } = ctx;
+    if (room.phase !== "quiz") return reply({ success: false, message: "문제를 푸는 중에만 건너뛸 수 있습니다." });
+
+    const quiz = room.quizList[room.currentQuizIndex];
+    clearAutoNextTimer(room);
+    // 점수는 정답 공개 때 더하므로, 공개 전에 건너뛰면 아무도 점수를 받지 않음
+    recordQuizResult(room, quiz, getPlayers(room), { skipped: true });
+    // 건너뛴 문제는 "출제됨"으로 치지 않음 (다음에 다시 낼 수 있게)
+    room.usedQuizIds = room.usedQuizIds.filter((id) => String(id) !== String(quiz.id));
+    io.to(roomCode).emit("updateQuizUsage", room.usedQuizIds);
+
+    reply(moveToNextQuiz(roomCode));
+  });
+
+  // ── 팀전: 참가자가 조 고르기 (대기실에서만, 게임 중에는 바꿀 수 없음) ──
+  on("chooseTeam", ({ team }, reply) => {
+    const { room, user, roomCode } = current();
+    if (!room) return reply({ success: false, message: "방이 존재하지 않습니다." });
+    if (user.role !== "player") return reply({ success: false, message: "참가자만 조를 고를 수 있습니다." });
+    if (!room.settings.teamMode) return reply({ success: false, message: "팀전이 아닙니다." });
+    if (room.gameStarted) return reply({ success: false, message: "게임 중에는 조를 바꿀 수 없습니다." });
+    if (!isValidTeam(room, team)) return reply({ success: false, message: "조를 다시 골라주세요." });
+
+    user.team = Number(team);
+    reply({ success: true, team: user.team });
+    broadcastUsers(roomCode);
+  });
+
+  // ── 게임이 끝난 뒤 진행자가 버튼을 눌렀을 때만: 문제별 정답률 · 결과 엑셀 ──
+  on("getResultStats", (payload, reply) => {
+    const ctx = requireHost(reply);
+    if (!ctx) return;
+    if (!(ctx.room.history || []).length) return reply({ success: false, message: "아직 진행한 문제가 없습니다." });
+    reply({ success: true, stats: buildStats(ctx.room) });
+  });
+
+  on("exportResult", (payload, reply) => {
+    const ctx = requireHost(reply);
+    if (!ctx) return;
+    const { room } = ctx;
+    if (!(room.history || []).length) return reply({ success: false, message: "아직 진행한 문제가 없습니다." });
+    const ranking = room.finalRanking || getRanking(room);
+    const teamRanking = room.finalTeamRanking || getTeamRanking(room, getPlayers(room));
+    const buffer = buildResultWorkbook(room, ranking, teamRanking);
+    reply({ success: true, fileName: resultFileName(), data: buffer.toString("base64") });
   });
 
   on("submitAnswer", ({ selectedAnswer }, reply) => {
@@ -1257,7 +1496,6 @@ io.on("connection", (socket) => {
 
     room.answers[user.id] = { selectedAnswer: answer, isCorrect, earnedScore, speedBonus };
     user.submitted = true;
-    user.score += earnedScore;
 
     // 정답 여부는 정답 공개 때 알려줍니다 (제출 직후 결과가 다른 사람에게 새지 않도록)
     reply({ success: true });
@@ -1271,27 +1509,8 @@ io.on("connection", (socket) => {
 
     if (room.phase !== "quiz") return reply({ success: false, message: "지금은 정답을 공개할 수 없습니다." });
 
-    const quiz = room.quizList[room.currentQuizIndex];
-    room.phase = "result";
-    applyNoSubmitPenalty(room, quiz);
-
-    clearAutoNextTimer(room);
-    room.autoNextAt = null;
-
-    if (room.settings.autoNext) {
-      room.autoNextAt = Date.now() + room.settings.autoNextDelay * 1000;
-      room.autoNextTimer = setTimeout(() => {
-        try {
-          moveToNextQuiz(roomCode);
-        } catch (error) {
-          console.error("자동 넘김 오류", error);
-        }
-      }, room.settings.autoNextDelay * 1000);
-    }
-
     reply({ success: true });
-    broadcastUsers(roomCode);
-    io.to(roomCode).emit("showResult", getResultData(room));
+    revealCurrentQuiz(roomCode);
   });
 
   on("nextQuiz", (payload, reply) => {
@@ -1325,7 +1544,10 @@ io.on("connection", (socket) => {
     room.penaltyApplied = false;
     room.quizList = [];
     room.finalRanking = null;
+    room.finalTeamRanking = null;
+    clearPreparedList(room);
     room.autoNextAt = null;
+    room.autoRevealAt = null;
 
     if (room.settings.resetUsedQuestionsOnLobby) room.usedQuizIds = [];
 
@@ -1395,6 +1617,79 @@ io.on("connection", (socket) => {
 });
 
 // ─────────────────────────────────────────────
+// 게임 문제 목록 · 미리보기 도우미
+// ─────────────────────────────────────────────
+function buildQuizList(room) {
+  let quizzes;
+  let skipped = [];
+  try {
+    ({ quizzes, skipped } = quizStore.collect(room.settings.setNames || []));
+  } catch (error) {
+    return { error: error.message };
+  }
+  if (quizzes.length === 0) {
+    return {
+      error: room.settings.setNames?.length
+        ? "고른 문제 세트에 문제가 없습니다. 게임 설정에서 세트를 확인하세요."
+        : "저장된 문제가 없습니다. 문제 관리에서 세트를 만들고 문제를 추가하세요.",
+    };
+  }
+
+  const quizList = makeGameQuizList(quizzes, room.settings, room.usedQuizIds);
+  if (quizList.length === 0) {
+    return { error: "출제 가능한 새 문제가 없습니다. 출제 기록을 초기화하거나 '이미 출제한 문제 제외'를 꺼주세요." };
+  }
+  return { quizList, skipped };
+}
+
+// 미리보기한 순서를 그대로 써도 되는지 판단하는 값 (설정·출제 기록이 바뀌면 달라짐)
+function preparedKeyOf(room) {
+  return JSON.stringify([room.settings, room.usedQuizIds]);
+}
+
+function clearPreparedList(room) {
+  room.preparedQuizList = null;
+  room.preparedKey = null;
+}
+
+function correctAnswerText(quiz) {
+  const type = quiz.quizType || "multiple";
+  if (type === "balance") return `A ${quiz.choice1} · B ${quiz.choice2}`;
+  if (type === "short") return String(quiz.shortAnswer || "").split(/[|\n]/).map((x) => x.trim()).filter(Boolean).join(" / ");
+  if (type === "ox") return Number(quiz.correctAnswer) === 1 ? "O" : "X";
+  return `${quiz.correctAnswer}번 · ${quiz[`choice${quiz.correctAnswer}`] ?? ""}`;
+}
+
+// ─────────────────────────────────────────────
+// 진행 중인 게임 저장 · 복구 (persist.js)
+// ─────────────────────────────────────────────
+const roomPersistence = createRoomPersistence({
+  dir: dataDir,
+  rooms,
+  onRestore(room) {
+    // 모두 "연결 끊김"으로 시작 → 돌아오지 않으면 원래 규칙대로 정리
+    room.users.forEach((user) => scheduleRemoval(room.code, user.id));
+
+    // 문제 푸는 중이었고 자동 정답 공개를 켰다면 다시 예약
+    if (room.phase === "quiz" && room.settings.autoReveal && room.autoRevealAt) {
+      const quizIndex = room.currentQuizIndex;
+      room.autoRevealTimer = setTimeout(() => {
+        const latest = rooms[room.code];
+        if (latest && latest.phase === "quiz" && latest.currentQuizIndex === quizIndex) revealCurrentQuiz(room.code);
+      }, Math.max(1000, room.autoRevealAt - Date.now()));
+    }
+    // 정답 공개 화면이었고 자동 다음 문제를 켰다면 다시 예약
+    if (room.phase === "result" && room.settings.autoNext && room.autoNextAt) {
+      room.autoNextAt = Math.max(Date.now() + 3000, room.autoNextAt);
+      room.autoNextTimer = setTimeout(() => moveToNextQuiz(room.code), room.autoNextAt - Date.now());
+    }
+  },
+});
+const restoredRooms = roomPersistence.restore();
+if (restoredRooms > 0) console.log(`저장해 둔 게임 ${restoredRooms}개를 다시 불러왔습니다. 참가자가 다시 접속하면 이어서 진행돼요.`);
+roomPersistence.start();
+
+// ─────────────────────────────────────────────
 // 화면 파일 제공
 // ─────────────────────────────────────────────
 const clientDistPath = path.join(__dirname, "../client/dist");
@@ -1419,8 +1714,8 @@ if (require.main === module) {
     console.log(`데이터 폴더: ${dataDir}`);
     console.log(`문제 폴더: ${setsDir}`);
     // 런처가 PIN을 정해 넘겨준 경우엔 런처 화면에 보이므로 로그 파일에 남기지 않음
-    if (!process.env.QUIZLIVE_ADMIN_PIN) console.log(`관리자 PIN: ${ADMIN_PIN}`);
+    if (!process.env.QUIZLIVE_ADMIN_PIN) console.log(`관리자 PIN: ${getAdminPin()}`);
   });
 }
 
-module.exports = { server, io, rooms, ADMIN_PIN, normalizeTextAnswer, getAcceptedAnswers, checkAnswer, quizStore, setsDir };
+module.exports = { server, io, rooms, roomPersistence, getAdminPin, normalizeTextAnswer, getAcceptedAnswers, checkAnswer, quizStore, setsDir };

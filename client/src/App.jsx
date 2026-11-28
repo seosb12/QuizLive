@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import socket, { getClientKey, getSavedRoom, request, saveRoom, setAdminToken } from "./socket";
-import { askAdminPin, confirmDialog, notify, toast } from "./utils/dialog";
+import socket, { getAdminToken, getClientKey, getSavedRoom, request, saveRoom, setAdminToken } from "./socket";
+import { confirmDialog, notify, toast } from "./utils/dialog";
 
 import Home from "./components/Home";
 import Lobby from "./components/Lobby";
@@ -17,11 +17,13 @@ function App() {
   const [isHost, setIsHost] = useState(false);
   const [users, setUsers] = useState([]);
   const [settings, setSettings] = useState(null);
+  const [defaultSettings, setDefaultSettings] = useState({});
 
   const [currentQuiz, setCurrentQuiz] = useState(null);
   const [myAnswer, setMyAnswer] = useState(null);
   const [result, setResult] = useState(null);
   const [ranking, setRanking] = useState([]);
+  const [teamRanking, setTeamRanking] = useState(null);
 
   const [connected, setConnected] = useState(socket.connected);
   const [hostOnline, setHostOnline] = useState(true);
@@ -53,6 +55,7 @@ function App() {
     setIsHost(snap.isHost);
     setUsers(snap.users || []);
     setSettings(snap.settings);
+    if (snap.defaultSettings) setDefaultSettings(snap.defaultSettings);
     setHostOnline(true);
 
     if (snap.phase === "quiz" && snap.currentQuiz) {
@@ -65,6 +68,7 @@ function App() {
       setPage("result");
     } else if (snap.phase === "final" && snap.ranking) {
       setRanking(snap.ranking);
+      setTeamRanking(snap.teamRanking || null);
       setPage("final");
     } else {
       setPage((prev) => (prev === "createQuiz" || prev === "settings" ? prev : "lobby"));
@@ -72,6 +76,14 @@ function App() {
   }, []);
 
   useEffect(() => {
+    // 휴대폰 등에서 PIN으로 관리자가 됐던 탭이면, 다시 연결될 때 확인증으로 관리자 권한을 되찾음
+    const restoreAdmin = async () => {
+      const token = getAdminToken();
+      if (!token) return;
+      const res = await request("adminLogin", { token });
+      if (res.tokenExpired) setAdminToken(null);
+    };
+
     const tryRejoin = async () => {
       const saved = getSavedRoom();
       if (!saved?.roomCode) return;
@@ -88,8 +100,9 @@ function App() {
     };
 
     const handlers = {
-      connect: () => {
+      connect: async () => {
         setConnected(true);
+        await restoreAdmin();
         tryRejoin();
       },
       disconnect: () => setConnected(false),
@@ -109,6 +122,7 @@ function App() {
       },
       gameEnd: (data) => {
         setRanking(data.ranking || []);
+        setTeamRanking(data.teamRanking || null);
         setPage("final");
       },
       backToLobby: () => {
@@ -132,7 +146,10 @@ function App() {
     };
 
     Object.entries(handlers).forEach(([event, fn]) => socket.on(event, fn));
-    if (socket.connected) tryRejoin();
+    // 화면이 준비되기 전에 이미 연결됐으면 connect 알림을 놓치므로 지금 상태로 맞춤
+    // (안 맞추면 연결돼 있는데도 "연결이 끊겼어요" 안내가 계속 보임)
+    setConnected(socket.connected);
+    if (socket.connected) restoreAdmin().then(tryRejoin);
 
     return () => {
       Object.entries(handlers).forEach(([event, fn]) => socket.off(event, fn));
@@ -140,33 +157,24 @@ function App() {
   }, [applySnapshot, resetToHome]);
 
   // ── 동작 ────────────────────────────────────
+  // 실패하면 안내 (관리자 PIN 입력 창을 직접 취소한 경우는 안내 생략)
   const fail = (res) => {
-    if (!res.success) notify(res.message || "요청을 처리하지 못했습니다.", "앗");
+    if (!res.success && !res.canceled) notify(res.message || "요청을 처리하지 못했습니다.", "앗");
     return !res.success;
   };
 
-  const ensureAdmin = async () => {
-    const res = await askAdminPin((pin) => request("adminLogin", { pin }));
-    if (res?.adminToken) setAdminToken(res.adminToken);
-    return Boolean(res);
-  };
-
+  // 다른 기기에서 방을 만들면 request가 관리자 PIN을 물어본 뒤 다시 시도함 (socket.js)
   const createRoom = async (nickname) => {
-    let res = await request("createRoom", { nickname, clientKey: getClientKey() });
-
-    if (!res.success && res.needAdmin) {
-      if (!(await ensureAdmin())) return;
-      res = await request("createRoom", { nickname, clientKey: getClientKey() });
-    }
-
+    const res = await request("createRoom", { nickname, clientKey: getClientKey() });
     if (fail(res)) return;
     applySnapshot(res);
   };
 
   const joinRoom = async (code, nickname) => {
     const res = await request("joinRoom", { roomCode: code, nickname, clientKey: getClientKey() });
-    if (fail(res)) return;
+    if (fail(res)) return false; // 입장 실패 → 처음 화면이 참여코드 칸을 흔들어 알려줌
     applySnapshot(res);
+    return true;
   };
 
   const saveSettings = async (next) => {
@@ -183,6 +191,17 @@ function App() {
     if (res.skipped?.length) toast(`읽을 수 없는 세트는 빼고 시작했어요: ${res.skipped.join(", ")}`);
   };
   const revealAnswer = async () => fail(await request("revealAnswer"));
+
+  // 잘못 낸 문제·시간이 부족할 때: 점수 없이 다음 문제로
+  const skipQuiz = async () => {
+    const ok = await confirmDialog(
+      "이 문제를 건너뛸까요? 아무도 점수를 받지 않고 다음 문제로 넘어가요. 건너뛴 문제는 출제 기록에 남지 않아요.",
+      "문제 건너뛰기",
+      "건너뛰기",
+      "취소"
+    );
+    if (ok) fail(await request("skipQuiz"));
+  };
   const nextQuiz = async () => fail(await request("nextQuiz"));
 
   const submitAnswer = async (answer) => {
@@ -250,7 +269,7 @@ function App() {
       />
     );
   } else if (page === "settings" && settings) {
-    content = <GameSettings settings={settings} onSave={saveSettings} onBack={() => setPage("lobby")} />;
+    content = <GameSettings settings={settings} defaults={defaultSettings} onSave={saveSettings} onBack={() => setPage("lobby")} />;
   } else if (page === "createQuiz") {
     content = <CreateQuiz onBack={() => setPage("lobby")} />;
   } else if (page === "quiz" && currentQuiz) {
@@ -262,6 +281,7 @@ function App() {
         myAnswer={myAnswer}
         onSubmit={submitAnswer}
         onReveal={revealAnswer}
+        onSkip={skipQuiz}
         onEndGame={endGameNow}
       />
     );
@@ -271,7 +291,7 @@ function App() {
     );
   } else if (page === "final") {
     content = (
-      <Final ranking={ranking} myId={myId} isHost={isHost} onLobby={goLobbyAfterGame} onLeave={leaveGame} />
+      <Final ranking={ranking} teamRanking={teamRanking} myId={myId} isHost={isHost} onLobby={goLobbyAfterGame} onLeave={leaveGame} />
     );
   }
 

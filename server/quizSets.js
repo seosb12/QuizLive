@@ -16,9 +16,11 @@ const crypto = require("crypto");
 const { readWorkbook, writeWorkbook } = require("./xlsx");
 const { resolveInsideDir } = require("./security");
 
-const COLUMNS = ["유형", "분류", "문제", "보기1", "보기2", "보기3", "보기4", "정답", "제한시간(초)", "사진·영상"];
-const KEYS = ["type", "category", "question", "choice1", "choice2", "choice3", "choice4", "answer", "timeLimit", "media"];
-const WIDTHS = [10, 14, 50, 22, 22, 22, 22, 18, 12, 22];
+// 마지막 "ID" 열은 엑셀에서 숨김: 앱이 문제를 알아보는 번호라서, 내용을 고쳐도 같은 문제로 인식 (출제 기록 유지)
+const COLUMNS = ["유형", "분류", "문제", "보기1", "보기2", "보기3", "보기4", "정답", "제한시간(초)", "사진·영상", "ID"];
+const KEYS = ["type", "category", "question", "choice1", "choice2", "choice3", "choice4", "answer", "timeLimit", "media", "id"];
+const WIDTHS = [10, 14, 50, 22, 22, 22, 22, 18, 12, 22, 12];
+const ID_COLUMN = KEYS.indexOf("id");
 
 // 머리글을 조금 다르게 써도 알아듣도록 (띄어쓰기·괄호·가운뎃점 무시)
 const HEADER_ALIASES = {
@@ -32,6 +34,7 @@ const HEADER_ALIASES = {
   answer: ["정답", "답", "answer"],
   timeLimit: ["제한시간", "시간", "제한시간초", "timelimit"],
   media: ["사진영상", "사진", "영상", "이미지", "미디어", "media"],
+  id: ["id", "문제id"],
 };
 
 const TYPE_LABEL = { multiple: "객관식", ox: "OX", short: "주관식", balance: "밸런스" };
@@ -85,9 +88,17 @@ function mediaNameFromUrl(url) {
   }
 }
 
-// 같은 내용이면 항상 같은 ID (엑셀 파일에 ID 열을 따로 두지 않기 위해)
-function contentId(quiz) {
+// 새 문제 ID (q + 무작위 10글자). 숫자로만 되면 엑셀이 숫자로 바꿀 수 있어서 q를 붙임
+function newId() {
+  return `q${crypto.randomBytes(5).toString("hex")}`;
+}
+
+// ID 칸이 비어 있는 줄(엑셀에서 직접 추가한 줄 등)의 임시 ID: 세트 이름 + 내용으로 계산
+// → 앱에서 한 번 저장하면 이 값이 ID 칸에 기록되어 그다음부터는 내용을 고쳐도 유지됨
+// (세트 이름을 넣어서, 다른 세트의 같은 문제와 ID가 겹치지 않게)
+function contentId(quiz, setName = "") {
   const key = JSON.stringify([
+    setName,
     quiz.quizType, quiz.question, quiz.choice1, quiz.choice2, quiz.choice3, quiz.choice4,
     quiz.correctAnswer, quiz.shortAnswer, quiz.category,
   ]);
@@ -168,6 +179,7 @@ function quizToRow(quiz) {
     answer,
     Number(quiz.timeLimit) > 0 ? Number(quiz.timeLimit) : "",
     mediaNameFromUrl(quiz.mediaUrl),
+    quiz.id || "",
   ];
 }
 
@@ -183,6 +195,7 @@ const GUIDE_ROWS = [
   ["", ""],
   ["참고", "첫 번째 시트(문제)만 읽어요. 위 열 말고 다른 열을 추가하면 앱에서 저장할 때 지워질 수 있어요."],
   ["참고", "앱이 이해하지 못한 줄은 지우지 않고 그대로 두고, 문제 관리 화면에 몇 번째 줄인지 알려줘요."],
+  ["ID (숨김 열)", "앱이 문제를 알아보는 번호예요. 지우거나 고치지 마세요. 새 줄을 추가할 때는 비워두면 앱이 채워요."],
 ];
 
 function createQuizStore({ dir, normalize, onChange }) {
@@ -304,7 +317,8 @@ function createQuizStore({ dir, normalize, onChange }) {
       rows.slice(1).forEach((row, i) => {
         const cells = {};
         for (const key of KEYS) cells[key] = colOf[key] !== undefined ? row[colOf[key]] ?? "" : "";
-        if (KEYS.every((k) => !String(cells[k]).trim())) return; // 빈 줄
+        // 빈 줄 (엑셀에서 내용만 지워 숨은 ID만 남은 줄도 빈 줄로 봄)
+        if (KEYS.every((k) => k === "id" || !String(cells[k]).trim())) return;
 
         const { quiz, error } = rowToQuiz(cells, normalize);
         const rowNumber = i + 2;
@@ -315,7 +329,9 @@ function createQuizStore({ dir, normalize, onChange }) {
           return;
         }
 
-        const base = contentId(quiz);
+        // 엑셀에 저장된 ID가 있으면 그대로, 없으면 임시 ID
+        const savedId = String(cells.id ?? "").trim();
+        const base = /^[A-Za-z0-9_-]{1,40}$/.test(savedId) ? savedId : contentId(quiz, name);
         const n = (seen.get(base) || 0) + 1;
         seen.set(base, n);
         quiz.id = n === 1 ? base : `${base}-${n}`;
@@ -324,6 +340,11 @@ function createQuizStore({ dir, normalize, onChange }) {
 
         if (quiz.mediaUrl.startsWith("/uploads/") && !fs.existsSync(path.join(mediaDir, mediaNameFromUrl(quiz.mediaUrl)))) {
           warnings.push({ row: rowNumber, message: `사진·영상 "${mediaNameFromUrl(quiz.mediaUrl)}"을 media 폴더에서 찾을 수 없어요.` });
+        }
+
+        // Cloudflare 주소(https)로 들어온 참가자 화면에서는 http:// 사진·영상을 브라우저가 막음
+        if (/^http:\/\//i.test(quiz.mediaUrl)) {
+          warnings.push({ row: rowNumber, message: "http:// 주소의 사진·영상은 Cloudflare로 접속한 휴대폰에서 안 보여요. https:// 주소나 media 폴더 파일을 쓰세요." });
         }
 
         entries.push({ quiz });
@@ -335,12 +356,16 @@ function createQuizStore({ dir, normalize, onChange }) {
     return data;
   }
 
-  function save(name, entries) {
+  function workbookOf(entries) {
     const rows = [COLUMNS, ...entries.map((e) => (e.quiz ? quizToRow(e.quiz) : e.raw))];
-    const buffer = writeWorkbook([
-      { name: "문제", rows, header: true, widths: WIDTHS, textColumns: true, validations: [{ col: 0, list: Object.values(TYPE_LABEL) }] },
+    return writeWorkbook([
+      { name: "문제", rows, header: true, widths: WIDTHS, hiddenColumns: [ID_COLUMN], textColumns: true, validations: [{ col: 0, list: Object.values(TYPE_LABEL) }] },
       { name: "작성법", rows: GUIDE_ROWS, header: true, widths: [14, 110] },
     ]);
+  }
+
+  function save(name, entries) {
+    const buffer = workbookOf(entries);
 
     // 임시 파일에 다 쓴 다음 바꿔치기 → 저장 도중 꺼져도 원래 파일이 깨지지 않음
     const target = fileOf(name);
@@ -439,7 +464,7 @@ function createQuizStore({ dir, normalize, onChange }) {
 
     addQuiz(name, quiz) {
       const { entries } = load(name);
-      save(name, [...entries, { quiz }]);
+      save(name, [...entries, { quiz: { ...quiz, id: newId() } }]);
     },
 
     updateQuiz(name, id, quiz) {
@@ -447,7 +472,7 @@ function createQuizStore({ dir, normalize, onChange }) {
       const index = entries.findIndex((e) => e.quiz && e.quiz.id === id);
       if (index < 0) throw new Error("그 사이 파일이 바뀌어서 문제를 찾을 수 없어요. 목록을 새로고침해 주세요.");
       const next = [...entries];
-      next[index] = { quiz };
+      next[index] = { quiz: { ...quiz, id } }; // 내용을 고쳐도 ID는 그대로 → 출제 기록 유지
       save(name, next);
     },
 
@@ -478,12 +503,23 @@ function createQuizStore({ dir, normalize, onChange }) {
       return { quizzes, skipped };
     },
 
+    // 팀원에게 나눠줄 빈 양식: 유형별 예시 4줄 + 작성법 시트 (ID 칸은 비워둠 → 앱이 저장할 때 채움)
+    templateBuffer() {
+      const example = (quiz) => ({ raw: quizToRow({ ...quiz, id: "" }) });
+      return workbookOf([
+        example({ quizType: "multiple", category: "응급처치", question: "의식이 없는 사람을 발견했을 때 가장 먼저 할 일은?", choice1: "물을 먹인다", choice2: "119에 신고하고 도움을 요청한다", choice3: "흔들어 깨운다", choice4: "그대로 둔다", correctAnswer: 2 }),
+        example({ quizType: "ox", category: "화재", question: "불이 나면 엘리베이터로 대피한다.", correctAnswer: 2, timeLimit: 15 }),
+        example({ quizType: "short", category: "응급처치", question: "의식은 없지만 숨을 쉬는 사람을 옆으로 눕히는 자세는?", shortAnswer: "회복자세|회복 자세" }),
+        example({ quizType: "balance", category: "밸런스", question: "수련회 첫날 밤에 하고 싶은 것은?", choice1: "레크리에이션", choice2: "일찍 자기" }),
+      ]);
+    },
+
     // v3.0.x까지 DB에 있던 문제를 "기존 문제" 세트로 옮김 (한 번만)
     importLegacy(name, quizzes) {
       if (exists(name)) return false;
       save(
         name,
-        quizzes.map((q) => ({ quiz: q }))
+        quizzes.map((q) => ({ quiz: { ...q, id: newId() } }))
       );
       return true;
     },

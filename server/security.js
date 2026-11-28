@@ -18,7 +18,12 @@ const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 
-const ADMIN_PIN = process.env.QUIZLIVE_ADMIN_PIN || String(crypto.randomInt(100000, 1000000));
+// 관리자 PIN: 런처가 정해서 넘겨줌 (런처의 [PIN 새로 만들기]로 바꿀 수 있음)
+let adminPin = process.env.QUIZLIVE_ADMIN_PIN || String(crypto.randomInt(100000, 1000000));
+
+function getAdminPin() {
+  return adminPin;
+}
 
 // 런처만 아는 비밀값: PIN 조회·공개 주소 등록 같은 런처 전용 API는 이 값이 있어야 응답
 const LAUNCHER_TOKEN = process.env.QUIZLIVE_LAUNCHER_TOKEN || "";
@@ -137,8 +142,10 @@ function isAdminHttp(req) {
 // ── PIN 무차별 대입 방지 ─────────────────────
 // 소켓마다가 아니라 IP마다 셈 (다시 연결해도 초기화되지 않음)
 // 서버 전체 실패가 너무 많으면 잠시 PIN 로그인을 모두 막음 (IP를 바꿔가며 시도하는 경우 대비)
+// 같은 와이파이의 다른 사람이 PIN을 몇 번 틀려도 진행자 태블릿이 바로 막히지 않게 IP당 10번
+// (10번/10분이면 6자리 PIN 90만 개를 찍는 데 1년이 넘게 걸림. 서버 PC 화면은 PIN이 필요 없어 영향 없음)
 const PIN_WINDOW_MS = 10 * 60 * 1000;
-const MAX_PIN_FAILS_PER_IP = 5;
+const MAX_PIN_FAILS_PER_IP = 10;
 const MAX_PIN_FAILS_TOTAL = 50;
 const pinFails = new Map(); // ip -> [실패 시각...]
 let pinFailsTotal = [];
@@ -169,7 +176,7 @@ function tryAdminPin(ip, pin) {
   const locked = pinLockMessage(ip);
   if (locked) return { success: false, message: locked };
 
-  if (!safeEqual(String(pin ?? "").trim(), ADMIN_PIN)) {
+  if (!safeEqual(String(pin ?? "").trim(), adminPin)) {
     const now = Date.now();
     const mine = recentFails(pinFails.get(ip) || [], now);
     mine.push(now);
@@ -181,6 +188,49 @@ function tryAdminPin(ip, pin) {
 
   pinFails.delete(ip);
   return { success: true, token: issueAdminToken() };
+}
+
+// PIN 바꾸기: 예전 PIN으로 받은 관리자 확인증은 모두 무효, 틀린 횟수 기록도 초기화
+function changeAdminPin(next) {
+  const value = String(next ?? "");
+  if (!/^\d{6}$/.test(value)) throw new Error("PIN은 숫자 6자리여야 합니다.");
+  adminPin = value;
+  adminTokens.clear();
+  pinFails.clear();
+  pinFailsTotal = [];
+}
+
+// ── 참여코드 무작위 대입 방지 ───────────────
+// 수련회처럼 같은 와이파이에 있는 휴대폰들은 Cloudflare에서 보면 IP가 하나로 보임 (통신사도 여러 폰이 IP를 나눠 씀)
+// → IP 하나만 막으면 오타 몇 번에 모두가 막힐 수 있어서 두 단계로 셈
+//   1) 연결(휴대폰 화면) 하나에서 10번 틀리면 그 연결만 막음 → 다른 사람은 영향 없음
+//   2) 같은 IP 전체에서 10분에 300번 틀리면 그 IP를 잠시 막음 → 연결을 바꿔가며 찍는 것 대비
+//      (300번/10분이면 6자리 코드 90만 개를 다 찍는 데 한 달 가까이 걸림)
+const JOIN_WINDOW_MS = 10 * 60 * 1000;
+const MAX_JOIN_FAILS_PER_SOCKET = 10;
+const MAX_JOIN_FAILS_PER_IP = 300;
+const joinFails = new Map(); // ip -> [실패 시각...]
+
+function joinLockMessage(ip, socketFails = 0) {
+  if (socketFails >= MAX_JOIN_FAILS_PER_SOCKET) {
+    return "참여코드를 너무 많이 틀렸어요. 진행자 화면의 6자리 코드를 확인하고 새로고침한 뒤 다시 입력하세요.";
+  }
+  const now = Date.now();
+  if (joinFails.size > 1000) {
+    for (const [key, list] of joinFails) if (!list.some((t) => now - t < JOIN_WINDOW_MS)) joinFails.delete(key);
+  }
+  const mine = (joinFails.get(ip) || []).filter((t) => now - t < JOIN_WINDOW_MS);
+  if (mine.length) joinFails.set(ip, mine);
+  else joinFails.delete(ip);
+  return mine.length >= MAX_JOIN_FAILS_PER_IP ? "참여코드 입력 시도가 너무 많아 잠시 막았어요. 10분 뒤 다시 시도하세요." : null;
+}
+
+function recordJoinFail(ip) {
+  const now = Date.now();
+  const mine = (joinFails.get(ip) || []).filter((t) => now - t < JOIN_WINDOW_MS);
+  mine.push(now);
+  joinFails.set(ip, mine);
+  if (mine.length === MAX_JOIN_FAILS_PER_IP) console.warn(`[보안] 참여코드 대량 실패로 IP 입장 제한 (${ip})`);
 }
 
 // ── Express / Socket.IO에 보안 설정 적용 ─────
@@ -257,7 +307,10 @@ function resolveInsideDir(dir, fileName) {
 }
 
 module.exports = {
-  ADMIN_PIN,
+  getAdminPin,
+  changeAdminPin,
+  joinLockMessage,
+  recordJoinFail,
   safeEqual,
   isSameSiteOrigin,
   isLocalRequest,
@@ -265,6 +318,7 @@ module.exports = {
   rejectLauncherRequest,
   clientIp,
   isAdminHttp,
+  isValidAdminToken,
   tryAdminPin,
   applyHttpSecurity,
   socketAllowRequest,

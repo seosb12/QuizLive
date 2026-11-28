@@ -292,7 +292,12 @@ function writeWorkbook(sheets) {
     const lastRow = Math.max(1, sheet.rows.length);
 
     const cols = (sheet.widths || [])
-      .map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"${sheet.textColumns ? ' style="2"' : ""}/>`)
+      .map(
+        (w, i) =>
+          `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"${sheet.textColumns ? ' style="2"' : ""}${
+            (sheet.hiddenColumns || []).includes(i) ? ' hidden="1"' : ""
+          }/>`
+      )
       .join("");
 
     const rowsXml = sheet.rows

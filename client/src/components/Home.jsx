@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { CodeInput, useShake } from "./Motion";
 
 function Home({ onCreate, onJoin }) {
   const params = new URLSearchParams(window.location.search);
@@ -9,7 +10,12 @@ function Home({ onCreate, onJoin }) {
   const [nickname, setNickname] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  // 틀린 칸을 흔들기 위한 신호 (숫자가 바뀔 때마다 한 번 흔들림)
+  const [codeShake, setCodeShake] = useState(0);
+  const [nameShake, setNameShake] = useState(0);
+  const nameShaking = useShake(nameShake);
   const nicknameRef = useRef(null);
+  const codeRef = useRef(null);
 
   useEffect(() => {
     if (codeFromLink) nicknameRef.current?.focus();
@@ -21,18 +27,27 @@ function Home({ onCreate, onJoin }) {
 
     if (mode === "join" && code.length !== 6) {
       setError("참여코드 6자리를 입력하세요.");
+      setCodeShake((n) => n + 1);
+      codeRef.current?.focus();
       return;
     }
     if (!name) {
       setError("닉네임을 입력하세요.");
+      setNameShake((n) => n + 1);
+      nicknameRef.current?.focus();
       return;
     }
 
     setError("");
     setBusy(true);
     try {
-      if (mode === "join") await onJoin(code, name);
-      else await onCreate(name);
+      if (mode === "join") {
+        const ok = await onJoin(code, name);
+        // 없는 방 등으로 입장하지 못하면 참여코드 칸을 흔들어 알려줌
+        if (ok === false) setCodeShake((n) => n + 1);
+      } else {
+        await onCreate(name);
+      }
     } finally {
       setBusy(false);
     }
@@ -71,25 +86,17 @@ function Home({ onCreate, onJoin }) {
         </div>
 
         {mode === "join" && (
-          <label className="field">
+          <div className="field">
             <span>참여코드</span>
-            <input
-              className="input input-code"
-              inputMode="numeric"
-              autoComplete="off"
-              placeholder="000000"
-              maxLength={6}
-              value={code}
-              onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
-            />
-          </label>
+            <CodeInput value={code} onChange={setCode} shake={codeShake} inputRef={codeRef} />
+          </div>
         )}
 
         <label className="field">
           <span>닉네임</span>
           <input
             ref={nicknameRef}
-            className="input"
+            className={nameShaking ? "input shake" : "input"}
             placeholder={mode === "join" ? "화면에 보일 이름" : "진행자 이름"}
             maxLength={16}
             value={nickname}
@@ -99,7 +106,7 @@ function Home({ onCreate, onJoin }) {
 
         {error && <p className="form-error">{error}</p>}
 
-        <button className="btn btn-primary btn-lg" type="submit" disabled={busy}>
+        <button className={busy ? "btn btn-primary btn-lg is-loading" : "btn btn-primary btn-lg"} type="submit" disabled={busy}>
           {busy ? "연결 중…" : mode === "join" ? "입장하기" : "방 만들기"}
         </button>
 
